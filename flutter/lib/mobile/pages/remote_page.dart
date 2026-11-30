@@ -25,6 +25,10 @@ import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
+import '../yosei/yosei_display_helper.dart';
+import '../yosei/yosei_gestures.dart';
+import '../yosei/yosei_session_overlay.dart';
+import '../yosei/yosei_theme.dart';
 
 final initText = '1' * 1024;
 
@@ -104,6 +108,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
 
+  // Yosei iOS display helper & floating pill state
+  YoseiDisplayClient? _yoseiHelper;
+  bool _yoseiPillExpanded = true;
+  bool _yoseiAutoFit = true;
+  bool _yoseiEdgeToEdge = true;
+  YoseiDisplayMode _yoseiMode = YoseiDisplayMode.beside;
+  YoseiDensity _yoseiDensity = YoseiDensity.balanced;
+  Timer? _yoseiResizeDebounce;
+  Size? _yoseiLastLogicalSize;
+
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
 
@@ -145,7 +159,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.chatModel
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
+    if (isIOS) {
+      _yoseiAutoFit = YoseiPrefs.autoFit;
+      _yoseiEdgeToEdge = YoseiPrefs.edgeToEdge;
+      _yoseiMode = YoseiPrefs.displayMode;
+      _yoseiDensity = YoseiPrefs.density;
+      final helperHost = YoseiPrefs.resolveHelperHostForPeer(widget.id);
+      if (helperHost != null && helperHost.isNotEmpty) {
+        _yoseiHelper = YoseiDisplayClient(
+          host: helperHost,
+          port: YoseiPrefs.helperPort,
+        );
+      }
+    }
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (isIOS && _yoseiAutoFit) {
+        _syncYoseiVirtualDisplay();
+      }
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
       if (gFFI.recordingModel.start) {
@@ -195,6 +225,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // down. The reconnect then re-attaches to the leaked session and is stuck on
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
+    _yoseiResizeDebounce?.cancel();
+    if (_yoseiHelper != null) {
+      unawaited(_yoseiHelper!.teardown());
+    }
     unawaited(bind.sessionClose(sessionId: sessionId));
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
@@ -482,6 +516,213 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+
+  Future<void> _syncYoseiVirtualDisplay({bool force = false}) async {
+    if (!isIOS || !mounted || _yoseiHelper == null) return;
+    if (!_yoseiAutoFit) {
+      await _yoseiHelper!.teardown();
+      if (mounted) setState(() {});
+      return;
+    }
+    final size = MediaQuery.of(context).size;
+    if (size.width < 100 || size.height < 100) return;
+    if (!force &&
+        _yoseiLastLogicalSize != null &&
+        (_yoseiLastLogicalSize!.width - size.width).abs() < 2 &&
+        (_yoseiLastLogicalSize!.height - size.height).abs() < 2 &&
+        _yoseiHelper!.virtualActive) {
+      return;
+    }
+    _yoseiLastLogicalSize = size;
+    final ok = await _yoseiHelper!.activateDisplay(
+      logicalScreenSize: size,
+      density: _yoseiDensity,
+      mode: _yoseiMode,
+      refreshRate: 60,
+    );
+    if (ok && mounted) {
+      await _yoseiHelper!.switchRustDeskToVirtualDisplay(gFFI);
+    }
+    if (mounted) setState(() {});
+  }
+
+  String _yoseiDisplayBadge() {
+    if (_yoseiHelper != null &&
+        _yoseiHelper!.virtualActive &&
+        _yoseiHelper!.activeWidth != null &&
+        _yoseiHelper!.activeHeight != null) {
+      return '${_yoseiHelper!.activeWidth}×${_yoseiHelper!.activeHeight}';
+    }
+    final displays = gFFI.ffiModel.pi.displays;
+    final cur = gFFI.ffiModel.pi.currentDisplay;
+    if (displays.isNotEmpty && cur >= 0 && cur < displays.length) {
+      final d = displays[cur];
+      return '${d.width}×${d.height}';
+    }
+    return 'Screen';
+  }
+
+  void _dismissSoftKeyboard() {
+    setState(() {
+      _showEdit = false;
+    });
+    gFFI.invokeMethod("enable_soft_keyboard", false);
+    _mobileFocusNode.unfocus();
+    _physicalFocusNode.requestFocus();
+  }
+
+  Widget _buildYoseiIOSPage(BuildContext context, bool keyboardIsVisible) {
+    final content = OrientationBuilder(builder: (ctx, orientation) {
+      if (_currentOrientation != orientation) {
+        Timer(const Duration(milliseconds: 200), () {
+          if (!mounted) return;
+          gFFI.dialogManager.resetMobileActionsOverlay(ffi: gFFI);
+          _currentOrientation = orientation;
+          gFFI.canvasModel.updateViewStyle();
+          if (_yoseiAutoFit && _yoseiHelper != null) {
+            _yoseiResizeDebounce?.cancel();
+            _yoseiResizeDebounce = Timer(const Duration(milliseconds: 300), () {
+              _syncYoseiVirtualDisplay(force: true);
+            });
+          }
+        });
+      }
+      final mobileBody = Container(
+        color: YoseiColors.bg,
+        child: inputModel.isPhysicalMouse.value
+            ? getBodyForMobile()
+            : YoseiMultiTouchLayer(
+                sessionId: sessionId,
+                onToggleControls: () {
+                  setState(() => _yoseiPillExpanded = !_yoseiPillExpanded);
+                },
+                child: RawTouchGestureDetectorRegion(
+                  child: getBodyForMobile(),
+                  ffi: gFFI,
+                ),
+              ),
+      );
+      return _yoseiEdgeToEdge ? mobileBody : SafeArea(child: mobileBody);
+    });
+
+    return WillPopScope(
+      onWillPop: () async {
+        clientClose(sessionId, gFFI);
+        return false;
+      },
+      child: Scaffold(
+        backgroundColor: YoseiColors.bg,
+        resizeToAvoidBottomInset: true,
+        body: Obx(
+          () => Stack(
+            children: [
+              getRawPointerAndKeyBody(Overlay(
+                initialEntries: [
+                  OverlayEntry(builder: (context) {
+                    return Container(
+                      color: YoseiColors.bg,
+                      child: content,
+                    );
+                  }),
+                ],
+              )),
+              if (gFFI.ffiModel.pi.isSet.isTrue &&
+                  gFFI.ffiModel.pi.displays.isNotEmpty)
+                YoseiSessionPill(
+                  expanded: _yoseiPillExpanded,
+                  touchMode: gFFI.ffiModel.touchMode,
+                  keyboardOpen: keyboardIsVisible || _showEdit,
+                  virtualDisplayActive: _yoseiHelper?.virtualActive ?? false,
+                  displayBadge: _yoseiDisplayBadge(),
+                  onToggleExpanded: () {
+                    setState(() => _yoseiPillExpanded = !_yoseiPillExpanded);
+                  },
+                  onToggleTouchMode: () {
+                    gFFI.ffiModel.toggleTouchMode();
+                    final v = gFFI.ffiModel.touchMode ? 'Y' : 'N';
+                    bind.mainSetLocalOption(key: kOptionTouchMode, value: v);
+                    setState(() {});
+                  },
+                  onToggleKeyboard: () {
+                    if (keyboardIsVisible || _showEdit) {
+                      _dismissSoftKeyboard();
+                    } else {
+                      openKeyboard();
+                    }
+                  },
+                  onOpenScreens: () {
+                    showYoseiScreensSheet(
+                      context: context,
+                      ffi: gFFI,
+                      autoFitEnabled: _yoseiAutoFit,
+                      edgeToEdgeEnabled: _yoseiEdgeToEdge,
+                      displayMode: _yoseiMode,
+                      density: _yoseiDensity,
+                      helperClient: _yoseiHelper,
+                      onUpdateDisplayConfig: ({
+                        bool? autoFit,
+                        bool? edgeToEdge,
+                        YoseiDisplayMode? mode,
+                        YoseiDensity? density,
+                      }) async {
+                        if (autoFit != null) {
+                          _yoseiAutoFit = autoFit;
+                          await YoseiPrefs.setAutoFit(autoFit);
+                        }
+                        if (edgeToEdge != null) {
+                          _yoseiEdgeToEdge = edgeToEdge;
+                          await YoseiPrefs.setEdgeToEdge(edgeToEdge);
+                        }
+                        if (mode != null) {
+                          _yoseiMode = mode;
+                          await YoseiPrefs.setDisplayMode(mode);
+                        }
+                        if (density != null) {
+                          _yoseiDensity = density;
+                          await YoseiPrefs.setDensity(density);
+                        }
+                        if (mounted) setState(() {});
+                        await _syncYoseiVirtualDisplay(force: true);
+                        await gFFI.canvasModel.updateViewStyle();
+                      },
+                    );
+                  },
+                  onOpenActions: () {
+                    showYoseiActionsSheet(
+                      context: context,
+                      sessionId: sessionId,
+                      onOpenRustDeskDisplayOptions: () {
+                        setState(() => _showEdit = false);
+                        showOptions(context, widget.id, gFFI.dialogManager);
+                      },
+                      onOpenRustDeskFullActions: () {
+                        setState(() => _showEdit = false);
+                        showActions(widget.id);
+                      },
+                      onOpenChat: () => onPressedTextChat(widget.id),
+                      onDisconnect: () => clientClose(sessionId, gFFI),
+                    );
+                  },
+                  onDisconnect: () => clientClose(sessionId, gFFI),
+                ),
+              if (keyboardIsVisible || _showEdit)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: YoseiMacKeyboardBar(
+                    inputModel: inputModel,
+                    sessionId: sessionId,
+                    onDismissKeyboard: _dismissSoftKeyboard,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
@@ -493,6 +734,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    if (isIOS) {
+      return _buildYoseiIOSPage(context, keyboardIsVisible);
+    }
 
     return WillPopScope(
       onWillPop: () async {
@@ -714,7 +958,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBodyForMobile() {
     return Container(
-        color: MyTheme.canvasColor,
+        color: isIOS ? YoseiColors.bg : MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
             ImagePaint(ffiModel: gFFI.ffiModel),
@@ -726,6 +970,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             Obx(() {
               final chatKeyboardRequested =
                   gFFI.chatModel.softKeyboardRequested.value;
+              if (isIOS) return const Offstage();
               return KeyHelpTools(
                   keyboardIsVisible: keyboardVisibilityController.isVisible &&
                       (_showEdit || chatKeyboardRequested),
