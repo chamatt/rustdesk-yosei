@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import CoreGraphics
-import Network
+import Darwin
 import CGVirtualDisplayBridge
 
 struct DisplayRequest: Codable {
@@ -358,62 +358,101 @@ final class VirtualDisplayManager {
 }
 
 final class HTTPServer {
-    private let port: NWEndpoint.Port
+    private let port: UInt16
     private let manager: VirtualDisplayManager
-    private let queue = DispatchQueue(label: "dev.chamatt.yoseidesk.http")
-    private var listener: NWListener?
+    private let acceptQueue = DispatchQueue(label: "dev.chamatt.yoseidesk.accept")
+    private let clientQueue = DispatchQueue(label: "dev.chamatt.yoseidesk.http", attributes: .concurrent)
+    private var listenFD: Int32 = -1
 
     init(port: UInt16, manager: VirtualDisplayManager) {
-        self.port = NWEndpoint.Port(rawValue: port)!
+        self.port = port
         self.manager = manager
     }
 
     func start() throws {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        let listener = try NWListener(using: params, on: port)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                fputs("[yoseidesk-helper] listening on tcp *:\(self.port.rawValue)\n", stderr)
-            case .failed(let err):
-                fputs("[yoseidesk-helper] listener failed: \(err)\n", stderr)
-            default:
-                break
+        // Use a standard dual-stack POSIX TCP socket (AF_INET6 with IPV6_V6ONLY=0)
+        // so connections succeed uniformly over loopback, LAN, and Tailscale utun interfaces.
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var v6only: Int32 = 0
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = port.bigEndian
+        addr.sin6_addr = in6addr_any
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
-        listener.newConnectionHandler = { [weak self] conn in
-            self?.handle(conn)
+        guard bindRes == 0 else {
+            let err = Int(errno)
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
         }
-        listener.start(queue: queue)
-        self.listener = listener
+        guard Darwin.listen(fd, 32) == 0 else {
+            let err = Int(errno)
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
+
+        listenFD = fd
+        fputs("[yoseidesk-helper] listening on tcp *:\(port)\n", stderr)
+
+        acceptQueue.async { [weak self] in
+            self?.acceptLoop()
+        }
     }
 
-    private func handle(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        var buffer = Data()
+    private func acceptLoop() {
+        while listenFD >= 0 {
+            var clientAddr = sockaddr_storage()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                if listenFD < 0 { break }
+                usleep(50_000)
+                continue
+            }
+            var nosigpipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        func receiveChunk() {
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-                guard let self = self else {
-                    conn.cancel()
-                    return
-                }
-                if let data = data, !data.isEmpty {
-                    buffer.append(data)
-                }
-                if let (status, body) = self.tryProcessHTTP(buffer) {
-                    self.sendResponse(conn: conn, status: status, body: body)
-                    return
-                }
-                if isComplete || error != nil || buffer.count > 1_048_576 {
-                    conn.cancel()
-                    return
-                }
-                receiveChunk()
+            clientQueue.async { [weak self] in
+                self?.handleClient(fd: clientFD)
             }
         }
-        receiveChunk()
+    }
+
+    private func handleClient(fd: Int32) {
+        defer { Darwin.close(fd) }
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 16384)
+
+        while buffer.count < 1_048_576 {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            buffer.append(contentsOf: chunk[0..<n])
+            if let (status, body) = tryProcessHTTP(buffer) {
+                sendResponse(fd: fd, status: status, body: body)
+                return
+            }
+        }
     }
 
     private func tryProcessHTTP(_ data: Data) -> (String, Data)? {
@@ -484,16 +523,22 @@ final class HTTPServer {
         }
     }
 
-    private func sendResponse(conn: NWConnection, status: String, body: Data) {
+    private func sendResponse(fd: Int32, status: String, body: Data) {
         let header = "HTTP/1.1 \(status)\r\n" +
             "Content-Type: application/json\r\n" +
             "Content-Length: \(body.count)\r\n" +
             "Connection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(body)
-        conn.send(content: payload, completion: .contentProcessed { _ in
-            conn.cancel()
-        })
+        payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var sent = 0
+            while sent < payload.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), payload.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
     }
 }
 
