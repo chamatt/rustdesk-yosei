@@ -477,19 +477,30 @@ final class HTTPServer {
         let path = rawPath.split(separator: "?").first.map(String.init) ?? rawPath
 
         var contentLength = 0
+        var isChunked = false
         for line in lines.dropFirst() {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
                 let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
                 contentLength = Int(val) ?? 0
+            } else if lower.hasPrefix("transfer-encoding:") && lower.contains("chunked") {
+                isChunked = true
             }
         }
         let bodyStart = headerEnd.upperBound
-        let availableBody = data.count - bodyStart
-        if availableBody < contentLength {
-            return nil
+        let bodyData: Data
+        if isChunked {
+            guard let decoded = decodeChunkedBody(Data(data[bodyStart...])) else {
+                return nil
+            }
+            bodyData = decoded
+        } else {
+            let availableBody = data.count - bodyStart
+            if availableBody < contentLength {
+                return nil
+            }
+            bodyData = Data(data[bodyStart..<(bodyStart + contentLength)])
         }
-        let bodyData = data[bodyStart..<(bodyStart + contentLength)]
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -499,27 +510,63 @@ final class HTTPServer {
             return (status, json)
         }
 
+        let result: (String, Data)
         switch (method, path) {
         case ("GET", "/health"), ("GET", "/display"), ("GET", "/"):
-            return encode(manager.snapshot(message: "ok", ok: true))
+            result = encode(manager.snapshot(message: "ok", ok: true))
 
         case ("POST", "/display"):
-            guard let req = try? JSONDecoder().decode(DisplayRequest.self, from: bodyData) else {
-                return encode(manager.snapshot(message: "Invalid JSON body", ok: false), status: "400 Bad Request")
+            if let req = try? JSONDecoder().decode(DisplayRequest.self, from: bodyData) {
+                let resp = manager.configure(req)
+                result = encode(resp, status: resp.ok ? "200 OK" : "500 Internal Server Error")
+            } else {
+                result = encode(manager.snapshot(message: "Invalid JSON body", ok: false), status: "400 Bad Request")
             }
-            let resp = manager.configure(req)
-            return encode(resp, status: resp.ok ? "200 OK" : "500 Internal Server Error")
 
         case ("POST", "/heartbeat"):
             struct HB: Codable { var ttlSeconds: Int? }
             let hb = try? JSONDecoder().decode(HB.self, from: bodyData)
-            return encode(manager.heartbeat(ttl: hb?.ttlSeconds))
+            result = encode(manager.heartbeat(ttl: hb?.ttlSeconds))
 
         case ("DELETE", "/display"):
-            return encode(manager.destroy())
+            result = encode(manager.destroy())
 
         default:
-            return encode(manager.snapshot(message: "Not found", ok: false), status: "404 Not Found")
+            result = encode(manager.snapshot(message: "Not found", ok: false), status: "404 Not Found")
+        }
+        if path != "/health" && path != "/heartbeat" {
+            fputs("[yoseidesk-helper] \(method) \(path) (body=\(bodyData.count)B chunked=\(isChunked)) -> \(result.0)\n", stderr)
+        }
+        return result
+    }
+
+    private func decodeChunkedBody(_ raw: Data) -> Data? {
+        var out = Data()
+        var idx = raw.startIndex
+        let crlf = Data([0x0D, 0x0A])
+        while true {
+            guard let lineEnd = raw.range(of: crlf, in: idx..<raw.endIndex) else {
+                return nil
+            }
+            let sizeStr = String(data: raw[idx..<lineEnd.lowerBound], encoding: .utf8)?
+                .split(separator: ";").first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(sizeStr, radix: 16) else {
+                return Data()
+            }
+            idx = lineEnd.upperBound
+            if chunkSize == 0 {
+                // Need trailing CRLF (or trailer + CRLF)
+                if raw.range(of: crlf, in: idx..<raw.endIndex) != nil || idx == raw.endIndex {
+                    return out
+                }
+                return nil
+            }
+            if raw.distance(from: idx, to: raw.endIndex) < chunkSize + 2 {
+                return nil
+            }
+            out.append(raw[idx..<raw.index(idx, offsetBy: chunkSize)])
+            idx = raw.index(idx, offsetBy: chunkSize + 2)
         }
     }
 

@@ -184,6 +184,7 @@ class _YoseiMultiTouchLayerState extends State<YoseiMultiTouchLayer> {
   @override
   Widget build(BuildContext context) {
     return Stack(
+      fit: StackFit.expand,
       children: [
         Listener(
           behavior: HitTestBehavior.translucent,

@@ -298,8 +298,7 @@ class YoseiDisplayClient {
     try {
       final uri = Uri.http('$host:$port', '/display');
       final req = await client.postUrl(uri).timeout(const Duration(seconds: 4));
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
+      final payload = utf8.encode(jsonEncode({
         'width': target.width.toInt(),
         'height': target.height.toInt(),
         'hiDPI': true,
@@ -307,6 +306,9 @@ class YoseiDisplayClient {
         'mode': mode == YoseiDisplayMode.only ? 'only' : 'beside',
         'ttlSeconds': 60,
       }));
+      req.headers.contentType = ContentType.json;
+      req.contentLength = payload.length;
+      req.add(payload);
       final resp = await req.close().timeout(const Duration(seconds: 5));
       final body = await resp.transform(utf8.decoder).join();
       if (resp.statusCode == 200) {
@@ -337,8 +339,10 @@ class YoseiDisplayClient {
       try {
         final uri = Uri.http('$host:$port', '/heartbeat');
         final req = await client.postUrl(uri).timeout(const Duration(seconds: 3));
+        final payload = utf8.encode(jsonEncode({'ttlSeconds': 60}));
         req.headers.contentType = ContentType.json;
-        req.write(jsonEncode({'ttlSeconds': 60}));
+        req.contentLength = payload.length;
+        req.add(payload);
         final resp = await req.close().timeout(const Duration(seconds: 3));
         await resp.drain();
       } catch (_) {

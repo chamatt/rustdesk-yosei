@@ -524,7 +524,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (mounted) setState(() {});
       return;
     }
-    final size = MediaQuery.of(context).size;
+    final canvasSize = gFFI.canvasModel.getSize();
+    final size = (canvasSize.width >= 100 && canvasSize.height >= 100)
+        ? canvasSize
+        : MediaQuery.of(context).size;
     if (size.width < 100 || size.height < 100) return;
     if (!force &&
         _yoseiLastLogicalSize != null &&
@@ -602,7 +605,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 ),
               ),
       );
-      return _yoseiEdgeToEdge ? mobileBody : SafeArea(child: mobileBody);
+      return _yoseiEdgeToEdge
+          ? SafeArea(
+              top: orientation == Orientation.portrait,
+              bottom: false,
+              child: mobileBody,
+            )
+          : SafeArea(child: mobileBody);
     });
 
     return WillPopScope(
@@ -615,6 +624,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         resizeToAvoidBottomInset: true,
         body: Obx(
           () => Stack(
+            fit: StackFit.expand,
             children: [
               getRawPointerAndKeyBody(Overlay(
                 initialEntries: [
@@ -959,7 +969,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget getBodyForMobile() {
     return Container(
         color: isIOS ? YoseiColors.bg : MyTheme.canvasColor,
-        child: Stack(children: () {
+        child: Stack(fit: StackFit.expand, children: () {
           final paints = [
             ImagePaint(ffiModel: gFFI.ffiModel),
             Positioned(
@@ -1476,9 +1486,11 @@ class ImagePaint extends StatelessWidget {
       }
     }
     final adjust = c.getAdjustY();
-    return CustomPaint(
-      painter: ImagePainter(
-          image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+    return SizedBox.expand(
+      child: CustomPaint(
+        painter: ImagePainter(
+            image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+      ),
     );
   }
 }
