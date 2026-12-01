@@ -110,21 +110,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   // Yosei iOS display helper & floating pill state
   YoseiDisplayClient? _yoseiHelper;
-  bool _yoseiPillExpanded = true;
   bool _yoseiAutoFit = true;
   bool _yoseiEdgeToEdge = true;
   bool _yoseiHideDock = true;
   bool _yoseiAutoFillWindows = true;
-  bool _yoseiDockOpen = false;
+  bool _yoseiAutoKeyboard = true;
+  bool _yoseiKeyboardAutoOpened = false;
   bool _yoseiDockLoading = false;
   List<MacAppItem> _yoseiMacApps = const [];
   YoseiDisplayMode _yoseiMode = YoseiDisplayMode.beside;
-  YoseiDensity _yoseiDensity = YoseiDensity.balanced;
+  YoseiDensity _yoseiDensity = YoseiDensity.large;
   Timer? _yoseiResizeDebounce;
-  Timer? _yoseiPillAutoCollapseTimer;
   Timer? _yoseiPostSyncStyleTimer;
+  Timer? _yoseiFocusCheckTimer;
+  Timer? _yoseiAppsRefreshTimer;
   Size? _yoseiLastLogicalSize;
-  bool _yoseiUserToggledPill = false;
   bool _iosKeyboardShownForEdit = false;
   final RxInt _yoseiContentVersion = 0.obs;
 
@@ -174,6 +174,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _yoseiEdgeToEdge = YoseiPrefs.edgeToEdge;
       _yoseiHideDock = YoseiPrefs.hideDock;
       _yoseiAutoFillWindows = YoseiPrefs.autoFillWindows;
+      _yoseiAutoKeyboard = YoseiPrefs.autoKeyboard;
       _yoseiMode = YoseiPrefs.displayMode;
       _yoseiDensity = YoseiPrefs.density;
       final helperHost = YoseiPrefs.resolveHelperHostForPeer(widget.id);
@@ -199,11 +200,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (_yoseiAutoFit) {
           _syncYoseiVirtualDisplay();
         }
-        _yoseiPillAutoCollapseTimer?.cancel();
-        _yoseiPillAutoCollapseTimer =
-            Timer(const Duration(milliseconds: 3200), () {
-          if (mounted && !_yoseiUserToggledPill && _yoseiPillExpanded && !_showEdit) {
-            setState(() => _yoseiPillExpanded = false);
+        // Populate persistent safe-area Mac Dock immediately & keep active state fresh.
+        unawaited(_refreshYoseiApps());
+        _yoseiAppsRefreshTimer?.cancel();
+        _yoseiAppsRefreshTimer =
+            Timer.periodic(const Duration(seconds: 15), (_) {
+          if (mounted && _yoseiHelper != null && !_showEdit) {
+            unawaited(_refreshYoseiApps(silent: true));
           }
         });
       }
@@ -257,8 +260,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
     _yoseiResizeDebounce?.cancel();
-    _yoseiPillAutoCollapseTimer?.cancel();
     _yoseiPostSyncStyleTimer?.cancel();
+    _yoseiFocusCheckTimer?.cancel();
+    _yoseiAppsRefreshTimer?.cancel();
     if (_yoseiHelper != null) {
       unawaited(_yoseiHelper!.teardown());
     }
@@ -334,6 +338,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
     }
     if (!mounted) return;
+    unawaited(_refreshYoseiApps(silent: true));
     setState(() {});
     _yoseiPostSyncStyleTimer?.cancel();
     _yoseiPostSyncStyleTimer = Timer(const Duration(milliseconds: 600), () {
@@ -597,8 +602,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       setState(() => _showEdit = true);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_showEdit) return;
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: SystemUiOverlay.values);
+        // Keep iOS status bar hidden so notch-ear session controls stay unobstructed.
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
         _mobileFocusNode.requestFocus();
       });
       _timer = Timer(const Duration(milliseconds: 80), () {
@@ -629,14 +634,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   /// resizes the Mac display).
   Size _computeYoseiViewportSize() {
     final mq = MediaQuery.of(context);
-    if (_yoseiEdgeToEdge) {
-      // Fill the entire physical iPhone screen edge-to-edge; interactive
-      // controls stay inside safe areas.
-      return mq.size;
-    }
-    final w = mq.size.width - mq.padding.left - mq.padding.right;
-    final h = mq.size.height - mq.padding.top - mq.padding.bottom;
-    return Size(w < 0 ? 0 : w, h < 0 ? 0 : h);
+    // Size the Mac virtual display to the exact unobstructed frame between
+    // the Dynamic Island / notch bar and the persistent bottom safe-area dock.
+    return YoseiSafeLayout.compute(mq, includeKeyboard: false).zoomedOutFitSize;
   }
 
   Future<void> _syncYoseiVirtualDisplay({bool force = false}) async {
@@ -681,25 +681,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  String _yoseiDisplayBadge() {
-    if (_yoseiHelper != null &&
-        _yoseiHelper!.virtualActive &&
-        _yoseiHelper!.activeWidth != null &&
-        _yoseiHelper!.activeHeight != null) {
-      return '${_yoseiHelper!.activeWidth}×${_yoseiHelper!.activeHeight}';
-    }
-    final displays = gFFI.ffiModel.pi.displays;
-    final cur = gFFI.ffiModel.pi.currentDisplay;
-    if (displays.isNotEmpty && cur >= 0 && cur < displays.length) {
-      final d = displays[cur];
-      return '${d.width}×${d.height}';
-    }
-    return 'Screen';
-  }
-
   void _dismissSoftKeyboard() {
     _timer?.cancel();
     _iosKeyboardShownForEdit = false;
+    _yoseiKeyboardAutoOpened = false;
     setState(() {
       _showEdit = false;
     });
@@ -708,26 +693,55 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
   }
 
-  Future<void> _refreshYoseiApps() async {
+  void _scheduleYoseiFocusKeyboardCheck({int delayMs = 180}) {
+    if (!isIOS || !_yoseiAutoKeyboard || _yoseiHelper == null) return;
+    _yoseiFocusCheckTimer?.cancel();
+    _yoseiFocusCheckTimer = Timer(Duration(milliseconds: delayMs), () async {
+      if (!mounted || !_yoseiAutoKeyboard || _yoseiHelper == null) return;
+      final info = await _yoseiHelper!.queryFocusedInput();
+      if (!mounted || info == null || !info.accessibilityGranted) return;
+      final kbOpen = _showEdit || keyboardVisibilityController.isVisible;
+      if (info.isTextInput) {
+        if (!kbOpen) {
+          _yoseiKeyboardAutoOpened = true;
+          openKeyboard();
+        }
+      } else if (_yoseiKeyboardAutoOpened && kbOpen) {
+        _dismissSoftKeyboard();
+      }
+    });
+  }
+
+  Future<void> _refreshYoseiApps({bool silent = false}) async {
     if (_yoseiHelper == null || !mounted) return;
-    setState(() => _yoseiDockLoading = true);
+    if (!silent) {
+      setState(() => _yoseiDockLoading = true);
+    }
     final apps = await _yoseiHelper!.fetchApps();
     if (!mounted) return;
     setState(() {
-      _yoseiMacApps = apps;
+      if (apps.isNotEmpty || !silent) {
+        _yoseiMacApps = apps;
+      }
       _yoseiDockLoading = false;
     });
   }
 
-  void _toggleYoseiDock() {
-    final next = !_yoseiDockOpen;
-    if (next && (_showEdit || keyboardVisibilityController.isVisible)) {
-      _dismissSoftKeyboard();
-    }
-    setState(() => _yoseiDockOpen = next);
-    if (next) {
-      unawaited(_refreshYoseiApps());
-    }
+  void _openYoseiActionsSheet() {
+    showYoseiActionsSheet(
+      context: context,
+      sessionId: sessionId,
+      onOpenRustDeskDisplayOptions: () {
+        setState(() => _showEdit = false);
+        showOptions(context, widget.id, gFFI.dialogManager);
+      },
+      onOpenRustDeskFullActions: () {
+        setState(() => _showEdit = false);
+        showActions(widget.id);
+      },
+      onOpenChat: () => onPressedTextChat(widget.id),
+      onDisconnect: () => clientClose(sessionId, gFFI),
+    );
   }
 
   Widget _buildYoseiRemoteCanvas() {
@@ -752,18 +766,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             ? getBodyForMobile()
             : YoseiMultiTouchLayer(
                 sessionId: sessionId,
-                onToggleControls: () {
-                  _yoseiUserToggledPill = true;
-                  _yoseiPillAutoCollapseTimer?.cancel();
-                  setState(() => _yoseiPillExpanded = !_yoseiPillExpanded);
-                },
+                onToggleControls: _openYoseiActionsSheet,
                 child: RawTouchGestureDetectorRegion(
                   child: getBodyForMobile(),
                   ffi: gFFI,
+                  onRemoteTap: _scheduleYoseiFocusKeyboardCheck,
                 ),
               ),
       );
-      return _yoseiEdgeToEdge ? mobileBody : SafeArea(child: mobileBody);
+      final layout = YoseiSafeLayout.compute(MediaQuery.of(ctx));
+      return Padding(
+        padding: EdgeInsets.only(
+          top: layout.topInset,
+          left: layout.leftInset,
+          right: layout.rightInset,
+        ),
+        child: mobileBody,
+      );
     });
   }
 
@@ -823,102 +842,155 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   ),
               if (gFFI.ffiModel.pi.isSet.isTrue &&
                   gFFI.ffiModel.pi.displays.isNotEmpty)
-                YoseiSessionPill(
-                  expanded: _yoseiPillExpanded,
-                  touchMode: gFFI.ffiModel.touchMode,
-                  keyboardOpen: keyboardIsVisible || _showEdit,
-                  dockOpen: _yoseiDockOpen,
-                  virtualDisplayActive: _yoseiHelper?.virtualActive ?? false,
-                  displayBadge: _yoseiDisplayBadge(),
-                  onToggleExpanded: () {
-                    _yoseiUserToggledPill = true;
-                    _yoseiPillAutoCollapseTimer?.cancel();
-                    setState(() => _yoseiPillExpanded = !_yoseiPillExpanded);
-                  },
-                  onToggleTouchMode: () {
-                    gFFI.ffiModel.toggleTouchMode();
-                    final v = gFFI.ffiModel.touchMode ? 'Y' : 'N';
-                    bind.mainSetLocalOption(key: kOptionTouchMode, value: v);
-                    setState(() {});
-                  },
-                  onToggleDock: _toggleYoseiDock,
-                  onToggleKeyboard: () {
-                    if (_yoseiDockOpen) {
-                      setState(() => _yoseiDockOpen = false);
-                    }
-                    if (keyboardIsVisible || _showEdit) {
-                      _dismissSoftKeyboard();
-                    } else {
-                      openKeyboard();
-                    }
-                  },
-                  onOpenScreens: () {
-                    showYoseiScreensSheet(
-                      context: context,
-                      ffi: gFFI,
-                      autoFitEnabled: _yoseiAutoFit,
-                      edgeToEdgeEnabled: _yoseiEdgeToEdge,
-                      hideDockEnabled: _yoseiHideDock,
-                      autoFillWindowsEnabled: _yoseiAutoFillWindows,
-                      displayMode: _yoseiMode,
-                      density: _yoseiDensity,
-                      helperClient: _yoseiHelper,
-                      onUpdateDisplayConfig: ({
-                        bool? autoFit,
-                        bool? edgeToEdge,
-                        bool? hideDock,
-                        bool? autoFillWindows,
-                        YoseiDisplayMode? mode,
-                        YoseiDensity? density,
-                      }) async {
-                        if (autoFit != null) {
-                          _yoseiAutoFit = autoFit;
-                          await YoseiPrefs.setAutoFit(autoFit);
-                        }
-                        if (edgeToEdge != null) {
-                          _yoseiEdgeToEdge = edgeToEdge;
-                          await YoseiPrefs.setEdgeToEdge(edgeToEdge);
-                          _yoseiContentVersion.value++;
-                        }
-                        if (hideDock != null) {
-                          _yoseiHideDock = hideDock;
-                          await YoseiPrefs.setHideDock(hideDock);
-                        }
-                        if (autoFillWindows != null) {
-                          _yoseiAutoFillWindows = autoFillWindows;
-                          await YoseiPrefs.setAutoFillWindows(autoFillWindows);
-                        }
-                        if (mode != null) {
-                          _yoseiMode = mode;
-                          await YoseiPrefs.setDisplayMode(mode);
-                        }
-                        if (density != null) {
-                          _yoseiDensity = density;
-                          await YoseiPrefs.setDensity(density);
-                        }
-                        if (mounted) setState(() {});
-                        await _syncYoseiVirtualDisplay(force: true);
-                        await gFFI.canvasModel.updateViewStyle();
-                      },
+                AnimatedBuilder(
+                  animation:
+                      Listenable.merge([gFFI.canvasModel, gFFI.imageModel]),
+                  builder: (ctx, _) {
+                    final layout = YoseiSafeLayout.compute(
+                      MediaQuery.of(ctx),
+                      includeKeyboard: true,
+                    );
+                    final minScale = gFFI.imageModel.minScale;
+                    final isZoomedIn = gFFI.imageModel.image != null &&
+                        gFFI.canvasModel.scale > minScale * 1.04;
+                    final kbOpen = keyboardIsVisible || _showEdit;
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        YoseiNotchControlsBar(
+                          layout: layout,
+                          touchMode: gFFI.ffiModel.touchMode,
+                          keyboardOpen: kbOpen,
+                          virtualDisplayActive:
+                              _yoseiHelper?.virtualActive ?? false,
+                          isZoomedIn: isZoomedIn,
+                          onToggleTouchMode: () {
+                            gFFI.ffiModel.toggleTouchMode();
+                            final v = gFFI.ffiModel.touchMode ? 'Y' : 'N';
+                            bind.mainSetLocalOption(
+                                key: kOptionTouchMode, value: v);
+                            setState(() {});
+                          },
+                          onToggleKeyboard: () {
+                            _yoseiKeyboardAutoOpened = false;
+                            if (kbOpen) {
+                              _dismissSoftKeyboard();
+                            } else {
+                              openKeyboard();
+                            }
+                          },
+                          onResetZoom: () {
+                            gFFI.canvasModel.resetOffset();
+                          },
+                          onOpenScreens: () {
+                            showYoseiScreensSheet(
+                              context: context,
+                              ffi: gFFI,
+                              autoFitEnabled: _yoseiAutoFit,
+                              edgeToEdgeEnabled: _yoseiEdgeToEdge,
+                              hideDockEnabled: _yoseiHideDock,
+                              autoFillWindowsEnabled: _yoseiAutoFillWindows,
+                              autoKeyboardEnabled: _yoseiAutoKeyboard,
+                              displayMode: _yoseiMode,
+                              density: _yoseiDensity,
+                              helperClient: _yoseiHelper,
+                              onUpdateDisplayConfig: ({
+                                bool? autoFit,
+                                bool? edgeToEdge,
+                                bool? hideDock,
+                                bool? autoFillWindows,
+                                bool? autoKeyboard,
+                                YoseiDisplayMode? mode,
+                                YoseiDensity? density,
+                              }) async {
+                                if (autoFit != null) {
+                                  _yoseiAutoFit = autoFit;
+                                  await YoseiPrefs.setAutoFit(autoFit);
+                                }
+                                if (edgeToEdge != null) {
+                                  _yoseiEdgeToEdge = edgeToEdge;
+                                  await YoseiPrefs.setEdgeToEdge(edgeToEdge);
+                                  _yoseiContentVersion.value++;
+                                }
+                                if (hideDock != null) {
+                                  _yoseiHideDock = hideDock;
+                                  await YoseiPrefs.setHideDock(hideDock);
+                                }
+                                if (autoFillWindows != null) {
+                                  _yoseiAutoFillWindows = autoFillWindows;
+                                  await YoseiPrefs.setAutoFillWindows(
+                                      autoFillWindows);
+                                }
+                                if (autoKeyboard != null) {
+                                  _yoseiAutoKeyboard = autoKeyboard;
+                                  await YoseiPrefs.setAutoKeyboard(
+                                      autoKeyboard);
+                                }
+                                if (mode != null) {
+                                  _yoseiMode = mode;
+                                  await YoseiPrefs.setDisplayMode(mode);
+                                }
+                                if (density != null) {
+                                  _yoseiDensity = density;
+                                  await YoseiPrefs.setDensity(density);
+                                }
+                                if (mounted) setState(() {});
+                                await _syncYoseiVirtualDisplay(force: true);
+                                await gFFI.canvasModel.updateViewStyle();
+                              },
+                            );
+                          },
+                          onOpenActions: _openYoseiActionsSheet,
+                          onDisconnect: () => clientClose(sessionId, gFFI),
+                        ),
+                        if (_yoseiHelper != null && !kbOpen)
+                          YoseiPersistentDock(
+                            layout: layout,
+                            visible: !isZoomedIn && !kbOpen,
+                            apps: _yoseiMacApps,
+                            loading: _yoseiDockLoading,
+                            onSelectApp: (app) async {
+                              await _yoseiHelper?.activateApp(
+                                app.bundleId,
+                                fillScreen: _yoseiAutoFillWindows,
+                              );
+                              Future.delayed(
+                                const Duration(milliseconds: 450),
+                                () => _refreshYoseiApps(silent: true),
+                              );
+                            },
+                            onSpotlight: () {
+                              sendMacShortcut(
+                                sessionId,
+                                'VK_SPACE',
+                                command: true,
+                              );
+                              if (_yoseiAutoKeyboard) {
+                                _yoseiKeyboardAutoOpened = true;
+                                Future.delayed(
+                                  const Duration(milliseconds: 140),
+                                  () {
+                                    if (mounted && !_showEdit) {
+                                      openKeyboard();
+                                    }
+                                  },
+                                );
+                              }
+                            },
+                            onFillWindow: () async {
+                              final ok =
+                                  await _yoseiHelper?.fillFrontWindow() ??
+                                      false;
+                              if (!ok && mounted) {
+                                await _yoseiHelper
+                                    ?.openAccessibilitySettings();
+                              }
+                            },
+                            onRefresh: () => _refreshYoseiApps(),
+                          ),
+                      ],
                     );
                   },
-                  onOpenActions: () {
-                    showYoseiActionsSheet(
-                      context: context,
-                      sessionId: sessionId,
-                      onOpenRustDeskDisplayOptions: () {
-                        setState(() => _showEdit = false);
-                        showOptions(context, widget.id, gFFI.dialogManager);
-                      },
-                      onOpenRustDeskFullActions: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
-                      onOpenChat: () => onPressedTextChat(widget.id),
-                      onDisconnect: () => clientClose(sessionId, gFFI),
-                    );
-                  },
-                  onDisconnect: () => clientClose(sessionId, gFFI),
                 ),
               if (keyboardIsVisible || _showEdit)
                 Positioned(
@@ -929,90 +1001,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     inputModel: inputModel,
                     sessionId: sessionId,
                     onDismissKeyboard: _dismissSoftKeyboard,
-                  ),
-                )
-              else if (_yoseiDockOpen && _yoseiHelper != null)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: YoseiVirtualDock(
-                    apps: _yoseiMacApps,
-                    loading: _yoseiDockLoading,
-                    accessibilityGranted:
-                        _yoseiHelper?.accessibilityGranted ?? false,
-                    onSelectApp: (app) async {
-                      await _yoseiHelper?.activateApp(
-                        app.bundleId,
-                        fillScreen: _yoseiAutoFillWindows,
-                      );
-                      if (mounted) {
-                        setState(() => _yoseiDockOpen = false);
-                      }
-                    },
-                    onSpotlight: () {
-                      setState(() => _yoseiDockOpen = false);
-                      sendMacShortcut(sessionId, 'VK_SPACE', command: true);
-                    },
-                    onFillWindow: () async {
-                      final ok = await _yoseiHelper?.fillFrontWindow() ?? false;
-                      if (!ok && mounted) {
-                        await _yoseiHelper?.openAccessibilitySettings();
-                      }
-                      if (mounted) {
-                        setState(() => _yoseiDockOpen = false);
-                      }
-                    },
-                    onRefresh: _refreshYoseiApps,
-                    onClose: () => setState(() => _yoseiDockOpen = false),
-                  ),
-                )
-              else if (gFFI.ffiModel.pi.isSet.isTrue &&
-                  gFFI.ffiModel.pi.displays.isNotEmpty &&
-                  _yoseiHelper != null &&
-                  _yoseiHelper!.virtualActive)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: MediaQuery.of(context).padding.bottom > 8 ? 6 : 8,
-                  child: Center(
-                    child: GestureDetector(
-                      onTap: _toggleYoseiDock,
-                      onVerticalDragEnd: (details) {
-                        if ((details.primaryVelocity ?? 0) < -120) {
-                          _toggleYoseiDock();
-                        }
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: const Color(0x7A12151D),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: YoseiColors.borderStrong,
-                            width: 0.6,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.apps_rounded,
-                                size: 12,
-                                color: YoseiColors.bronze.withOpacity(0.9)),
-                            const SizedBox(width: 5),
-                            const Text(
-                              'Dock',
-                              style: TextStyle(
-                                color: YoseiColors.textSecondary,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
                   ),
                 ),
             ],
@@ -1794,14 +1782,14 @@ class ImagePaint extends StatelessWidget {
       final mismatch =
           (img.width - dw).abs() > 16 || (img.height - dh).abs() > 16;
       if (mismatch && c.viewStyle.style == kRemoteViewStyleAdaptive) {
+        final fitH =
+            (c.size.height - c.getYoseiDockBandHeight()).clamp(1.0, 10000.0);
         final s1 = c.size.width / img.width;
-        final s2 = c.size.height / img.height;
+        final s2 = fitH / img.height;
         drawScale = s1 < s2 ? s1 : s2;
         if (drawScale > 0) {
           drawX = ((c.size.width - img.width * drawScale) / 2) / drawScale;
-          drawY =
-              (((c.size.height - img.height * drawScale) / 2) + adjust) /
-                  drawScale;
+          drawY = adjust / drawScale;
         }
       }
     }

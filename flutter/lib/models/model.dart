@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/yosei/yosei_display_helper.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -2040,18 +2041,22 @@ class ImageModel with ChangeNotifier {
   // mobile only
   double get minScale {
     if (_image == null) return 1.5;
-    final size = parent.target!.canvasModel.getSize();
-    final xscale = size.width / _image!.width;
-    final yscale = size.height / _image!.height;
+    final canvasModel = parent.target!.canvasModel;
+    final size = canvasModel.getSize();
     if (isIOS) {
-      // Never allow zooming out smaller than filling the iPhone screen.
-      // When the virtual display aspect ratio matches the iPhone screen, use
-      // max(xscale, yscale) so there is zero sub-pixel black letterboxing.
+      // Fit cleanly inside the unobstructed zoomed-out frame (below the
+      // Dynamic Island / notch bar and above the persistent bottom safe-area dock).
+      final dockH = canvasModel.getYoseiDockBandHeight();
+      final fitH = (size.height - dockH).clamp(1.0, 10000.0);
+      final xscale = size.width / _image!.width;
+      final yscale = fitH / _image!.height;
       if (yscale > 0 && (xscale / yscale - 1.0).abs() < 0.04) {
         return max(xscale, yscale);
       }
       return min(xscale, yscale);
     }
+    final xscale = size.width / _image!.width;
+    final yscale = size.height / _image!.height;
     return min(xscale, yscale) / 1.5;
   }
 
@@ -2359,25 +2364,40 @@ class CanvasModel with ChangeNotifier {
     // If minimized, w or h may be negative here.
     double w = size.width - leftToEdge - rightToEdge;
     double h = size.height - topToEdge - bottomToEdge;
+    if (isIOS) {
+      final extraBottom =
+          parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ?? 0;
+      final layout = YoseiSafeLayout.compute(
+        mediaData,
+        includeKeyboard: true,
+        extraBottomOverlay: extraBottom,
+      );
+      return layout.canvasWidgetSize;
+    }
     if (isMobile) {
-      final yoseiEdgeToEdge =
-          isIOS && bind.mainGetLocalOption(key: 'yosei-edge-to-edge') != 'N';
+      // Account for horizontal safe area insets on both orientations.
+      w = w - mediaData.padding.left - mediaData.padding.right;
       // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
       // bottom overlay (e.g. key-help tools) so the canvas is not covered.
       h = h -
           mediaData.viewInsets.bottom -
           (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
               0);
-      if (!yoseiEdgeToEdge) {
-        // Account for horizontal safe area insets on both orientations.
-        w = w - mediaData.padding.left - mediaData.padding.right;
-        final isPortrait = size.height > size.width;
-        if (isPortrait) {
-          h = h - mediaData.padding.top;
-        }
+      final isPortrait = size.height > size.width;
+      if (isPortrait) {
+        h = h - mediaData.padding.top;
       }
     }
     return Size(w < 0 ? 0 : w, h < 0 ? 0 : h);
+  }
+
+  /// Height reserved at the bottom of the iOS canvas when fully zoomed out for
+  /// the persistent safe-area Mac Dock (0 when soft keyboard is open).
+  double getYoseiDockBandHeight() {
+    if (!isIOS) return 0.0;
+    final mediaData = MediaQueryData.fromView(ui.window);
+    return YoseiSafeLayout.compute(mediaData, includeKeyboard: true)
+        .dockBandHeight;
   }
 
   // mobile only
@@ -2456,6 +2476,26 @@ class CanvasModel with ChangeNotifier {
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
+    if (isIOS && displayWidth > 0 && displayHeight > 0) {
+      // Fit cleanly inside the unobstructed zoomed-out frame (above persistent dock)
+      // and top-align flush right below the Dynamic Island / notch bar.
+      final dockH = getYoseiDockBandHeight();
+      final fitH = (size.height - dockH).clamp(1.0, 10000.0);
+      final xscale = size.width / displayWidth;
+      final yscale = fitH / displayHeight;
+      final fitScale = (yscale > 0 && (xscale / yscale - 1.0).abs() < 0.04)
+          ? max(xscale, yscale)
+          : min(xscale, yscale);
+      if (fitScale > 0 && _lastViewStyle.style == kRemoteViewStyleAdaptive) {
+        _scale = fitScale;
+      }
+      _x = (size.width - displayWidth * _scale) / 2;
+      final dh = displayHeight * _scale;
+      _y = dh <= size.height + 1.0 ? 0.0 : (size.height - dh) / 2;
+      _clampOffsetForIOS();
+      _moveToCenterCursor();
+      return;
+    }
     _x = (size.width - displayWidth * _scale) / 2;
     _y = (size.height - displayHeight * _scale) / 2;
     if (isMobile) {
@@ -2729,7 +2769,9 @@ class CanvasModel with ChangeNotifier {
     }
     if (_size.height > 0 && dh > 0) {
       if (dh <= _size.height + 1.0) {
-        _y = (_size.height - dh) / 2;
+        // Keep top edge flush beneath the Dynamic Island bar so the persistent
+        // bottom safe-area dock sits cleanly below the Mac screen when zoomed out.
+        _y = 0.0;
       } else {
         _y = _y.clamp(_size.height - dh, 0.0);
       }

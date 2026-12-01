@@ -127,6 +127,90 @@ class HelperHealth {
   });
 }
 
+/// Unified iOS safe-area chrome geometry shared across CanvasModel, ImageModel,
+/// virtual display sizing, notch-ear top controls, and the persistent bottom dock.
+class YoseiSafeLayout {
+  final double topInset;
+  final double leftInset;
+  final double rightInset;
+  final double dockBandHeight;
+  final Size canvasWidgetSize;
+  final Size zoomedOutFitSize;
+  final bool isPortrait;
+
+  const YoseiSafeLayout({
+    required this.topInset,
+    required this.leftInset,
+    required this.rightInset,
+    required this.dockBandHeight,
+    required this.canvasWidgetSize,
+    required this.zoomedOutFitSize,
+    required this.isPortrait,
+  });
+
+  static YoseiSafeLayout compute(
+    MediaQueryData mq, {
+    bool includeKeyboard = true,
+    double extraBottomOverlay = 0.0,
+  }) {
+    final isPortrait = mq.size.height >= mq.size.width;
+    final topInset = isPortrait
+        ? (mq.padding.top > 0 ? mq.padding.top : 44.0)
+        : mq.padding.top;
+    final leftInset = isPortrait
+        ? mq.padding.left
+        : (mq.padding.left > 0 ? mq.padding.left : 52.0);
+    final rightInset = mq.padding.right;
+    final kb = includeKeyboard ? mq.viewInsets.bottom : 0.0;
+    final keyboardOpen = kb > 40.0;
+    final dockBandHeight = keyboardOpen
+        ? 0.0
+        : (isPortrait
+            ? (mq.padding.bottom > 20 ? mq.padding.bottom + 18.0 : 52.0)
+            : (mq.padding.bottom > 10 ? mq.padding.bottom + 21.0 : 42.0));
+    final w = (mq.size.width - leftInset - rightInset).clamp(1.0, 10000.0);
+    final h = (mq.size.height - topInset - kb - extraBottomOverlay)
+        .clamp(1.0, 10000.0);
+    final fitH = (h - dockBandHeight).clamp(1.0, 10000.0);
+    return YoseiSafeLayout(
+      topInset: topInset,
+      leftInset: leftInset,
+      rightInset: rightInset,
+      dockBandHeight: dockBandHeight,
+      canvasWidgetSize: Size(w, h),
+      zoomedOutFitSize: Size(w, fitH),
+      isPortrait: isPortrait,
+    );
+  }
+}
+
+class YoseiFocusInfo {
+  final bool accessibilityGranted;
+  final bool isTextInput;
+  final String role;
+  final String subrole;
+  final String appBundleId;
+  final String elementId;
+
+  const YoseiFocusInfo({
+    required this.accessibilityGranted,
+    required this.isTextInput,
+    required this.role,
+    required this.subrole,
+    required this.appBundleId,
+    required this.elementId,
+  });
+
+  factory YoseiFocusInfo.fromJson(Map<String, dynamic> j) => YoseiFocusInfo(
+        accessibilityGranted: j['accessibilityGranted'] == true,
+        isTextInput: j['isTextInput'] == true,
+        role: (j['role'] as String?) ?? '',
+        subrole: (j['subrole'] as String?) ?? '',
+        appBundleId: (j['appBundleId'] as String?) ?? '',
+        elementId: (j['elementId'] as String?) ?? '',
+      );
+}
+
 class MacAppItem {
   final String name;
   final String bundleId;
@@ -171,6 +255,17 @@ class YoseiPrefs {
   static const _kEdgeToEdge = 'yosei-edge-to-edge';
   static const _kHideDock = 'yosei-hide-dock';
   static const _kAutoFillWindows = 'yosei-auto-fill-windows';
+  static const _kAutoKeyboard = 'yosei-auto-keyboard';
+
+  static bool get autoKeyboard {
+    final v = bind.mainGetLocalOption(key: _kAutoKeyboard);
+    return v.isEmpty ? true : v == 'Y';
+  }
+
+  static Future<void> setAutoKeyboard(bool value) async {
+    await bind.mainSetLocalOption(
+        key: _kAutoKeyboard, value: value ? 'Y' : 'N');
+  }
 
   static bool get hideDock {
     final v = bind.mainGetLocalOption(key: _kHideDock);
@@ -586,6 +681,29 @@ class YoseiDisplayClient {
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<YoseiFocusInfo?> queryFocusedInput() async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 500);
+    try {
+      final uri = Uri.http('$host:$port', '/focus');
+      final req = await client
+          .getUrl(uri)
+          .timeout(const Duration(milliseconds: 600));
+      final resp =
+          await req.close().timeout(const Duration(milliseconds: 700));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        accessibilityGranted = json['accessibilityGranted'] == true;
+        return YoseiFocusInfo.fromJson(json);
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+    return null;
   }
 
   Future<bool> openAccessibilitySettings() async {

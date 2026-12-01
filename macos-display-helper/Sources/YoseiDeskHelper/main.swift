@@ -63,6 +63,16 @@ struct ActivateAppRequest: Codable {
     var fillScreen: Bool?
 }
 
+struct FocusResponse: Codable {
+    var ok: Bool
+    var accessibilityGranted: Bool
+    var isTextInput: Bool
+    var role: String
+    var subrole: String
+    var appBundleId: String
+    var elementId: String
+}
+
 struct DisplayInfo: Codable {
     var id: UInt32
     var index: Int
@@ -105,6 +115,7 @@ final class VirtualDisplayManager {
     private var hideDockRequested: Bool = true
     private var autoFillWindowsEnabled: Bool = true
     private var iconCache: [String: String] = [:]
+    private var axEnabledPids: Set<pid_t> = []
     private var workspaceObserver: NSObjectProtocol?
     private var lastHeartbeat: Date = .distantPast
     private var ttlSeconds: TimeInterval = 300
@@ -558,6 +569,141 @@ final class VirtualDisplayManager {
         }
     }
 
+    func queryFocusedInput() -> FocusResponse {
+        return onMain {
+            let trusted = AXIsProcessTrusted()
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let bundleId = frontApp?.bundleIdentifier ?? ""
+            guard trusted else {
+                return FocusResponse(
+                    ok: true,
+                    accessibilityGranted: false,
+                    isTextInput: false,
+                    role: "",
+                    subrole: "",
+                    appBundleId: bundleId,
+                    elementId: ""
+                )
+            }
+
+            // Enable Chromium/Electron manual accessibility once per PID so
+            // web/editor inputs (Antigravity, T3 Code, VS Code, Chrome) report
+            // AXTextArea / AXTextField / AXEditable cleanly.
+            if let pid = frontApp?.processIdentifier, !axEnabledPids.contains(pid) {
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                axEnabledPids.insert(pid)
+            }
+
+            let systemWide = AXUIElementCreateSystemWide()
+            var focusedObj: CFTypeRef?
+            var err = AXUIElementCopyAttributeValue(
+                systemWide,
+                kAXFocusedUIElementAttribute as CFString,
+                &focusedObj
+            )
+            if err != .success || focusedObj == nil, let pid = frontApp?.processIdentifier {
+                let appEl = AXUIElementCreateApplication(pid)
+                err = AXUIElementCopyAttributeValue(
+                    appEl,
+                    kAXFocusedUIElementAttribute as CFString,
+                    &focusedObj
+                )
+            }
+            guard err == .success, let rawEl = focusedObj else {
+                return FocusResponse(
+                    ok: true,
+                    accessibilityGranted: true,
+                    isTextInput: false,
+                    role: "",
+                    subrole: "",
+                    appBundleId: bundleId,
+                    elementId: ""
+                )
+            }
+
+            let axEl = rawEl as! AXUIElement
+            func strAttr(_ el: AXUIElement, _ name: String) -> String {
+                var val: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, name as CFString, &val) == .success,
+                      let s = val as? String else { return "" }
+                return s
+            }
+            func boolAttr(_ el: AXUIElement, _ name: String) -> Bool? {
+                var val: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, name as CFString, &val) == .success,
+                      let n = val as? NSNumber else { return nil }
+                return n.boolValue
+            }
+            func isSettable(_ el: AXUIElement, _ name: String) -> Bool {
+                var settable: DarwinBoolean = false
+                let e = AXUIElementIsAttributeSettable(el, name as CFString, &settable)
+                return e == .success && settable.boolValue
+            }
+            func checkEditable(_ el: AXUIElement) -> (Bool, String, String) {
+                let role = strAttr(el, kAXRoleAttribute as String)
+                let subrole = strAttr(el, kAXSubroleAttribute as String)
+                if boolAttr(el, kAXEnabledAttribute as String) == false {
+                    return (false, role, subrole)
+                }
+                if boolAttr(el, "AXEditable") == true {
+                    return (true, role, subrole)
+                }
+                if role == "AXTextField" || role == "AXSearchField" ||
+                   role == "AXSecureTextField" || role == "AXComboBox" {
+                    return (true, role, subrole)
+                }
+                if role == "AXTextArea" {
+                    // Distinguish editable text areas (editors, prompt boxes, Terminal)
+                    // from read-only scrollable logs/documents.
+                    let editable = isSettable(el, kAXValueAttribute as String) ||
+                                   isSettable(el, kAXSelectedTextAttribute as String)
+                    return (editable, role, subrole)
+                }
+                if subrole == "AXSearchField" || subrole == "AXSecureTextField" {
+                    return (true, role, subrole)
+                }
+                return (false, role, subrole)
+            }
+
+            var (isInput, role, subrole) = checkEditable(axEl)
+            // Walk up 1 parent if focus landed on a text leaf inside a contenteditable/text input
+            if !isInput && (role == "AXStaticText" || role == "AXGroup" || role == "AXWebArea") {
+                var parentObj: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axEl, kAXParentAttribute as CFString, &parentObj) == .success,
+                   let pRaw = parentObj {
+                    let parentEl = pRaw as! AXUIElement
+                    let (pInput, pRole, pSubrole) = checkEditable(parentEl)
+                    if pInput {
+                        isInput = true
+                        role = pRole
+                        subrole = pSubrole
+                    }
+                }
+            }
+
+            var posStr = ""
+            var posObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axEl, kAXPositionAttribute as CFString, &posObj) == .success,
+               let pVal = posObj {
+                var pt = CGPoint.zero
+                if AXValueGetValue(pVal as! AXValue, .cgPoint, &pt) {
+                    posStr = "\(Int(pt.x))x\(Int(pt.y))"
+                }
+            }
+            let elementId = "\(bundleId)|\(role)|\(subrole)|\(posStr)"
+            return FocusResponse(
+                ok: true,
+                accessibilityGranted: true,
+                isTextInput: isInput,
+                role: role,
+                subrole: subrole,
+                appBundleId: bundleId,
+                elementId: elementId
+            )
+        }
+    }
+
     func openAccessibilitySettings() -> DisplayResponse {
         onMain {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -931,13 +1077,17 @@ final class HTTPServer {
             let resp = manager.fillFrontWindow()
             result = encode(resp, status: resp.ok ? "200 OK" : "403 Forbidden")
 
+        case ("GET", "/focus"):
+            let data = (try? encoder.encode(manager.queryFocusedInput())) ?? Data("{}".utf8)
+            result = ("200 OK", data)
+
         case ("POST", "/accessibility/open"):
             result = encode(manager.openAccessibilitySettings())
 
         default:
             result = encode(manager.snapshot(message: "Not found", ok: false), status: "404 Not Found")
         }
-        if path != "/health" && path != "/heartbeat" {
+        if path != "/health" && path != "/heartbeat" && path != "/focus" {
             fputs("[yoseidesk-helper] \(method) \(path) (body=\(bodyData.count)B chunked=\(isChunked)) -> \(result.0)\n", stderr)
         }
         return result

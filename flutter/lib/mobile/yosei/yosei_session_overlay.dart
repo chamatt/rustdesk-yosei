@@ -484,6 +484,7 @@ Future<void> showYoseiScreensSheet({
   required bool edgeToEdgeEnabled,
   required bool hideDockEnabled,
   required bool autoFillWindowsEnabled,
+  required bool autoKeyboardEnabled,
   required YoseiDisplayMode displayMode,
   required YoseiDensity density,
   required YoseiDisplayClient? helperClient,
@@ -492,6 +493,7 @@ Future<void> showYoseiScreensSheet({
     bool? edgeToEdge,
     bool? hideDock,
     bool? autoFillWindows,
+    bool? autoKeyboard,
     YoseiDisplayMode? mode,
     YoseiDensity? density,
   }) onUpdateDisplayConfig,
@@ -508,6 +510,7 @@ Future<void> showYoseiScreensSheet({
       bool edgeToEdge = edgeToEdgeEnabled;
       bool hideDock = hideDockEnabled;
       bool autoFill = autoFillWindowsEnabled;
+      bool autoKeyboard = autoKeyboardEnabled;
       YoseiDisplayMode mode = displayMode;
       YoseiDensity curDensity = density;
       bool busy = false;
@@ -524,6 +527,7 @@ Future<void> showYoseiScreensSheet({
             bool? newEdge,
             bool? newHideDock,
             bool? newAutoFill,
+            bool? newAutoKeyboard,
             YoseiDisplayMode? newMode,
             YoseiDensity? newDensity,
           }) async {
@@ -532,6 +536,7 @@ Future<void> showYoseiScreensSheet({
               if (newEdge != null) edgeToEdge = newEdge;
               if (newHideDock != null) hideDock = newHideDock;
               if (newAutoFill != null) autoFill = newAutoFill;
+              if (newAutoKeyboard != null) autoKeyboard = newAutoKeyboard;
               if (newMode != null) mode = newMode;
               if (newDensity != null) curDensity = newDensity;
               busy = true;
@@ -541,6 +546,7 @@ Future<void> showYoseiScreensSheet({
               edgeToEdge: newEdge,
               hideDock: newHideDock,
               autoFillWindows: newAutoFill,
+              autoKeyboard: newAutoKeyboard,
               mode: newMode,
               density: newDensity,
             );
@@ -723,6 +729,12 @@ Future<void> showYoseiScreensSheet({
                     subtitle: 'Snap active Mac apps full-screen to iPhone',
                     value: autoFill,
                     onChanged: (v) => applyChange(newAutoFill: v),
+                  ),
+                  _SettingRow(
+                    title: 'Auto Keyboard on Text Input',
+                    subtitle: 'Show iOS keyboard automatically when clicking text fields',
+                    value: autoKeyboard,
+                    onChanged: (v) => applyChange(newAutoKeyboard: v),
                   ),
                   if (helperConnected && autoFill && !axGranted)
                     Container(
@@ -1516,4 +1528,506 @@ Future<void> showYoseiAllToolsSheet({
       );
     },
   );
+}
+
+
+/// Compact session chrome that lives strictly inside the iPhone Dynamic Island
+/// / Notch safe-area "ears" (left & right of the island in portrait, top &
+/// bottom of the island in landscape), stealing zero pixels from the Mac screen.
+class YoseiNotchControlsBar extends StatelessWidget {
+  final YoseiSafeLayout layout;
+  final bool touchMode;
+  final bool keyboardOpen;
+  final bool virtualDisplayActive;
+  final bool isZoomedIn;
+  final VoidCallback onToggleTouchMode;
+  final VoidCallback onToggleKeyboard;
+  final VoidCallback onOpenScreens;
+  final VoidCallback onOpenActions;
+  final VoidCallback onResetZoom;
+  final VoidCallback onDisconnect;
+
+  const YoseiNotchControlsBar({
+    super.key,
+    required this.layout,
+    required this.touchMode,
+    required this.keyboardOpen,
+    required this.virtualDisplayActive,
+    required this.isZoomedIn,
+    required this.onToggleTouchMode,
+    required this.onToggleKeyboard,
+    required this.onOpenScreens,
+    required this.onOpenActions,
+    required this.onResetZoom,
+    required this.onDisconnect,
+  });
+
+  Widget _earButton({
+    required IconData icon,
+    required VoidCallback onTap,
+    bool active = false,
+    bool accentDot = false,
+    Color? iconColor,
+    String? tooltip,
+    double size = 30,
+  }) {
+    final btn = InkWell(
+      canRequestFocus: false,
+      borderRadius: BorderRadius.circular(999),
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: active
+              ? YoseiColors.bronzeSoft
+              : Colors.white.withOpacity(0.08),
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: active
+                ? YoseiColors.bronze.withOpacity(0.55)
+                : Colors.white.withOpacity(0.10),
+            width: 0.8,
+          ),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Icon(
+              icon,
+              size: size * 0.54,
+              color: iconColor ??
+                  (active ? YoseiColors.bronze : YoseiColors.textPrimary),
+            ),
+            if (accentDot)
+              Positioned(
+                top: 5,
+                right: 5,
+                child: Container(
+                  width: 5,
+                  height: 5,
+                  decoration: const BoxDecoration(
+                    color: YoseiColors.online,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (tooltip != null) {
+      return Tooltip(message: tooltip, child: btn);
+    }
+    return btn;
+  }
+
+  Widget _zoomResetChip() {
+    return InkWell(
+      canRequestFocus: false,
+      borderRadius: BorderRadius.circular(999),
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onResetZoom();
+      },
+      child: Container(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: YoseiColors.bronzeSoft,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: YoseiColors.bronze.withOpacity(0.55),
+            width: 0.8,
+          ),
+        ),
+        alignment: Alignment.center,
+        child: const Text(
+          '1×',
+          style: TextStyle(
+            color: YoseiColors.bronze,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (layout.isPortrait) {
+      final topInset = layout.topInset;
+      const btnSize = 28.0;
+      final topPad = ((topInset - btnSize) * 0.52).clamp(6.0, 20.0);
+      return Positioned(
+        top: 0,
+        left: 0,
+        right: 0,
+        height: topInset,
+        child: Focus(
+          canRequestFocus: false,
+          descendantsAreFocusable: false,
+          child: Container(
+            color: YoseiColors.bg,
+            padding: EdgeInsets.only(
+              top: topPad,
+              left: 10,
+              right: 10,
+            ),
+            alignment: Alignment.topCenter,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                _earButton(
+                  icon: Icons.close_rounded,
+                  iconColor: const Color(0xFFF87171),
+                  tooltip: 'Disconnect',
+                  onTap: onDisconnect,
+                  size: btnSize,
+                ),
+                const SizedBox(width: 6),
+                _earButton(
+                  icon: touchMode
+                      ? Icons.touch_app_rounded
+                      : Icons.mouse_rounded,
+                  active: touchMode,
+                  tooltip: touchMode ? 'Direct Touch' : 'Trackpad',
+                  onTap: onToggleTouchMode,
+                  size: btnSize,
+                ),
+                const SizedBox(width: 6),
+                _earButton(
+                  icon: Icons.fit_screen_rounded,
+                  active: virtualDisplayActive,
+                  accentDot: virtualDisplayActive,
+                  tooltip: 'Screens & Scale',
+                  onTap: onOpenScreens,
+                  size: btnSize,
+                ),
+                const Spacer(),
+                if (isZoomedIn) ...[
+                  _zoomResetChip(),
+                  const SizedBox(width: 6),
+                ],
+                _earButton(
+                  icon: keyboardOpen
+                      ? Icons.keyboard_hide_rounded
+                      : Icons.keyboard_rounded,
+                  active: keyboardOpen,
+                  tooltip: 'Keyboard',
+                  onTap: onToggleKeyboard,
+                  size: btnSize,
+                ),
+                const SizedBox(width: 6),
+                _earButton(
+                  icon: Icons.more_horiz_rounded,
+                  tooltip: 'Mac Actions & Shortcuts',
+                  onTap: onOpenActions,
+                  size: btnSize,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    const btnSize = 30.0;
+    return Positioned(
+      top: 0,
+      bottom: 0,
+      left: 0,
+      width: layout.leftInset,
+      child: Focus(
+        canRequestFocus: false,
+        descendantsAreFocusable: false,
+        child: Container(
+          color: YoseiColors.bg,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              _earButton(
+                icon: Icons.close_rounded,
+                iconColor: const Color(0xFFF87171),
+                tooltip: 'Disconnect',
+                onTap: onDisconnect,
+                size: btnSize,
+              ),
+              const SizedBox(height: 8),
+              _earButton(
+                icon:
+                    touchMode ? Icons.touch_app_rounded : Icons.mouse_rounded,
+                active: touchMode,
+                tooltip: touchMode ? 'Direct Touch' : 'Trackpad',
+                onTap: onToggleTouchMode,
+                size: btnSize,
+              ),
+              const SizedBox(height: 8),
+              _earButton(
+                icon: Icons.fit_screen_rounded,
+                active: virtualDisplayActive,
+                accentDot: virtualDisplayActive,
+                tooltip: 'Screens & Scale',
+                onTap: onOpenScreens,
+                size: btnSize,
+              ),
+              const Spacer(),
+              if (isZoomedIn) ...[
+                _zoomResetChip(),
+                const SizedBox(height: 8),
+              ],
+              _earButton(
+                icon: keyboardOpen
+                    ? Icons.keyboard_hide_rounded
+                    : Icons.keyboard_rounded,
+                active: keyboardOpen,
+                tooltip: 'Keyboard',
+                onTap: onToggleKeyboard,
+                size: btnSize,
+              ),
+              const SizedBox(height: 8),
+              _earButton(
+                icon: Icons.more_horiz_rounded,
+                tooltip: 'Mac Actions & Shortcuts',
+                onTap: onOpenActions,
+                size: btnSize,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Persistent single-row Mac Dock nestled cleanly inside the iPhone bottom safe
+/// area when fully zoomed out (zero pixels overlapping the Mac screen). Smoothly
+/// slides away when zoomed in or when the soft keyboard opens.
+class YoseiPersistentDock extends StatelessWidget {
+  final YoseiSafeLayout layout;
+  final bool visible;
+  final List<MacAppItem> apps;
+  final bool loading;
+  final void Function(MacAppItem app) onSelectApp;
+  final VoidCallback onSpotlight;
+  final VoidCallback onFillWindow;
+  final VoidCallback onRefresh;
+
+  const YoseiPersistentDock({
+    super.key,
+    required this.layout,
+    required this.visible,
+    required this.apps,
+    required this.loading,
+    required this.onSelectApp,
+    required this.onSpotlight,
+    required this.onFillWindow,
+    required this.onRefresh,
+  });
+
+  Widget _actionIcon({
+    required IconData icon,
+    required VoidCallback onTap,
+    required double size,
+    bool accent = false,
+    String? tooltip,
+  }) {
+    final child = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: InkWell(
+        canRequestFocus: false,
+        borderRadius: BorderRadius.circular(10),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          onTap();
+        },
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: size,
+              height: size,
+              decoration: BoxDecoration(
+                color: accent
+                    ? YoseiColors.bronzeSoft
+                    : Colors.white.withOpacity(0.08),
+                borderRadius: BorderRadius.circular(size * 0.28),
+                border: Border.all(
+                  color: accent
+                      ? YoseiColors.bronze.withOpacity(0.5)
+                      : YoseiColors.border,
+                  width: 0.8,
+                ),
+              ),
+              child: Icon(
+                icon,
+                size: size * 0.56,
+                color: accent ? YoseiColors.bronze : YoseiColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 5),
+          ],
+        ),
+      ),
+    );
+    return tooltip != null ? Tooltip(message: tooltip, child: child) : child;
+  }
+
+  Widget _appIcon(MacAppItem app, double size) {
+    final iconBytes = app.iconBytes;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: InkWell(
+        canRequestFocus: false,
+        borderRadius: BorderRadius.circular(10),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          onSelectApp(app);
+        },
+        child: Tooltip(
+          message: app.name,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: size,
+                height: size,
+                decoration: BoxDecoration(
+                  color: app.active
+                      ? YoseiColors.bronzeSoft
+                      : Colors.white.withOpacity(0.06),
+                  borderRadius: BorderRadius.circular(size * 0.28),
+                  border: Border.all(
+                    color: app.active
+                        ? YoseiColors.bronze.withOpacity(0.8)
+                        : Colors.white.withOpacity(0.08),
+                    width: app.active ? 1.2 : 0.7,
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: iconBytes != null
+                    ? Padding(
+                        padding: const EdgeInsets.all(2.5),
+                        child: Image.memory(
+                          iconBytes,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                        ),
+                      )
+                    : Icon(
+                        Icons.apps_rounded,
+                        size: size * 0.55,
+                        color: YoseiColors.textSecondary,
+                      ),
+              ),
+              const SizedBox(height: 2),
+              Container(
+                width: app.active ? 6 : 3,
+                height: 3,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: app.active
+                      ? YoseiColors.bronze
+                      : (app.running
+                          ? Colors.white.withOpacity(0.55)
+                          : Colors.transparent),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final height = layout.dockBandHeight;
+    if (height <= 0) return const SizedBox.shrink();
+    final iconSize = layout.isPortrait ? 28.0 : 23.0;
+    final bottomPad = layout.isPortrait ? 12.0 : 9.0;
+
+    return Positioned(
+      left: layout.leftInset,
+      right: layout.rightInset,
+      bottom: 0,
+      height: height,
+      child: IgnorePointer(
+        ignoring: !visible,
+        child: AnimatedSlide(
+          offset: visible ? Offset.zero : const Offset(0, 1.0),
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          child: AnimatedOpacity(
+            opacity: visible ? 1.0 : 0.0,
+            duration: const Duration(milliseconds: 150),
+            child: Focus(
+              canRequestFocus: false,
+              descendantsAreFocusable: false,
+              child: Container(
+                decoration: const BoxDecoration(
+                  color: YoseiColors.bg,
+                  border: Border(
+                    top: BorderSide(color: YoseiColors.border, width: 0.6),
+                  ),
+                ),
+                padding: EdgeInsets.only(
+                  left: 8,
+                  right: 8,
+                  top: layout.isPortrait ? 4.0 : 3.0,
+                  bottom: bottomPad,
+                ),
+                alignment: Alignment.center,
+                child: loading && apps.isEmpty
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: YoseiColors.bronze,
+                        ),
+                      )
+                    : ListView(
+                        scrollDirection: Axis.horizontal,
+                        physics: const BouncingScrollPhysics(),
+                        children: [
+                          _actionIcon(
+                            icon: Icons.search_rounded,
+                            size: iconSize,
+                            accent: true,
+                            tooltip: 'Spotlight',
+                            onTap: onSpotlight,
+                          ),
+                          _actionIcon(
+                            icon: Icons.open_in_full_rounded,
+                            size: iconSize,
+                            tooltip: 'Fill Window',
+                            onTap: onFillWindow,
+                          ),
+                          Container(
+                            width: 1,
+                            margin: const EdgeInsets.fromLTRB(5, 4, 5, 9),
+                            color: YoseiColors.borderStrong,
+                          ),
+                          for (final app in apps) _appIcon(app, iconSize),
+                          _actionIcon(
+                            icon: Icons.refresh_rounded,
+                            size: iconSize,
+                            tooltip: 'Refresh Apps',
+                            onTap: onRefresh,
+                          ),
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
