@@ -14,9 +14,9 @@ enum YoseiDisplayMode {
 }
 
 enum YoseiDensity {
-  large, // ~1.12x logical scale (bigger text & controls)
-  balanced, // ~1.35x logical scale (Yosei sweet spot)
-  compact, // ~1.60x logical scale (more desktop workspace)
+  large, // ~1.15x logical scale (bigger text & menu bar)
+  balanced, // ~1.30x logical scale (comfortable iPhone reading size)
+  compact, // ~1.65x logical scale (wide workspace, full notifications fit)
 }
 
 extension YoseiDensityExt on YoseiDensity {
@@ -45,11 +45,11 @@ extension YoseiDensityExt on YoseiDensity {
   double get scaleFactor {
     switch (this) {
       case YoseiDensity.large:
-        return 1.12;
+        return 1.15;
       case YoseiDensity.balanced:
-        return 1.35;
+        return 1.30;
       case YoseiDensity.compact:
-        return 1.60;
+        return 1.65;
     }
   }
 
@@ -109,6 +109,9 @@ class HelperHealth {
   final int? height;
   final int? displayIndex;
   final String? mode;
+  final bool accessibilityGranted;
+  final bool dockHidden;
+  final bool autoFillWindows;
 
   const HelperHealth({
     required this.online,
@@ -118,7 +121,43 @@ class HelperHealth {
     this.height,
     this.displayIndex,
     this.mode,
+    this.accessibilityGranted = false,
+    this.dockHidden = false,
+    this.autoFillWindows = true,
   });
+}
+
+class MacAppItem {
+  final String name;
+  final String bundleId;
+  final bool running;
+  final bool active;
+  final Uint8List? iconBytes;
+
+  const MacAppItem({
+    required this.name,
+    required this.bundleId,
+    required this.running,
+    required this.active,
+    this.iconBytes,
+  });
+
+  static MacAppItem fromJson(Map<String, dynamic> map) {
+    Uint8List? icon;
+    final b64 = map['iconBase64'] as String?;
+    if (b64 != null && b64.isNotEmpty) {
+      try {
+        icon = base64Decode(b64);
+      } catch (_) {}
+    }
+    return MacAppItem(
+      name: (map['name'] ?? '').toString(),
+      bundleId: (map['bundleId'] ?? '').toString(),
+      running: map['running'] == true,
+      active: map['active'] == true,
+      iconBytes: icon,
+    );
+  }
 }
 
 /// Manages Yosei-style preferences, saved Macs, and live communication with
@@ -130,6 +169,27 @@ class YoseiPrefs {
   static const _kHelperPort = 'yosei-helper-port';
   static const _kSavedMacs = 'yosei-saved-macs';
   static const _kEdgeToEdge = 'yosei-edge-to-edge';
+  static const _kHideDock = 'yosei-hide-dock';
+  static const _kAutoFillWindows = 'yosei-auto-fill-windows';
+
+  static bool get hideDock {
+    final v = bind.mainGetLocalOption(key: _kHideDock);
+    return v.isEmpty ? true : v == 'Y';
+  }
+
+  static Future<void> setHideDock(bool value) async {
+    await bind.mainSetLocalOption(key: _kHideDock, value: value ? 'Y' : 'N');
+  }
+
+  static bool get autoFillWindows {
+    final v = bind.mainGetLocalOption(key: _kAutoFillWindows);
+    return v.isEmpty ? true : v == 'Y';
+  }
+
+  static Future<void> setAutoFillWindows(bool value) async {
+    await bind.mainSetLocalOption(
+        key: _kAutoFillWindows, value: value ? 'Y' : 'N');
+  }
 
   static bool get autoFit {
     final v = bind.mainGetLocalOption(key: _kAutoFit);
@@ -245,9 +305,17 @@ class YoseiDisplayClient {
   int? activeDisplayIndex;
   bool virtualActive = false;
   bool helperReachable = false;
+  bool accessibilityGranted = false;
+  bool dockHidden = false;
+  bool autoFillWindows = true;
   String? lastError;
+  VoidCallback? onVirtualDisplayLost;
 
-  YoseiDisplayClient({required this.host, this.port = 7719});
+  YoseiDisplayClient({
+    required this.host,
+    this.port = 7719,
+    this.onVirtualDisplayLost,
+  });
 
   static Future<HelperHealth> checkHealth(String host, {int port = 7719}) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
@@ -266,6 +334,9 @@ class YoseiDisplayClient {
           height: json['height'] as int?,
           displayIndex: json['displayIndex'] as int?,
           mode: json['mode'] as String?,
+          accessibilityGranted: json['accessibilityGranted'] == true,
+          dockHidden: json['dockHidden'] == true,
+          autoFillWindows: json['autoFillWindows'] != false,
         );
       }
     } catch (_) {
@@ -280,10 +351,26 @@ class YoseiDisplayClient {
   /// device screen's exact aspect ratio and requested density preset.
   static Size computeTargetResolution(Size logicalScreenSize, YoseiDensity density) {
     final scale = density.scaleFactor;
-    int w = ((logicalScreenSize.width * scale) / 2).round() * 2;
-    int h = ((logicalScreenSize.height * scale) / 2).round() * 2;
-    w = w.clamp(420, 2560);
-    h = h.clamp(420, 2560);
+    double rawW = logicalScreenSize.width * scale;
+    double rawH = logicalScreenSize.height * scale;
+    // Match yoseidesk-helper's HiDPI logical ceiling (1920 -> 3840px @2x)
+    // proportionally so the exact iPhone aspect ratio is always preserved.
+    const maxLogical = 1920.0;
+    const minLogical = 480.0;
+    final maxDim = rawW > rawH ? rawW : rawH;
+    if (maxDim > maxLogical && maxDim > 0) {
+      final k = maxLogical / maxDim;
+      rawW *= k;
+      rawH *= k;
+    }
+    final minDim = rawW < rawH ? rawW : rawH;
+    if (minDim < minLogical && minDim > 0) {
+      final k = minLogical / minDim;
+      rawW *= k;
+      rawH *= k;
+    }
+    final int w = ((rawW / 2).round() * 2).clamp(320, 1920);
+    final int h = ((rawH / 2).round() * 2).clamp(320, 1920);
     return Size(w.toDouble(), h.toDouble());
   }
 
@@ -291,6 +378,8 @@ class YoseiDisplayClient {
     required Size logicalScreenSize,
     required YoseiDensity density,
     required YoseiDisplayMode mode,
+    bool hideDock = true,
+    bool autoFillWindows = true,
     int refreshRate = 60,
   }) async {
     final target = computeTargetResolution(logicalScreenSize, density);
@@ -304,7 +393,9 @@ class YoseiDisplayClient {
         'hiDPI': true,
         'refreshRate': refreshRate,
         'mode': mode == YoseiDisplayMode.only ? 'only' : 'beside',
-        'ttlSeconds': 60,
+        'ttlSeconds': 300,
+        'hideDock': hideDock,
+        'autoFillWindows': autoFillWindows,
       }));
       req.headers.contentType = ContentType.json;
       req.contentLength = payload.length;
@@ -318,6 +409,9 @@ class YoseiDisplayClient {
         activeWidth = (json['width'] as int?) ?? target.width.toInt();
         activeHeight = (json['height'] as int?) ?? target.height.toInt();
         activeDisplayIndex = json['displayIndex'] as int?;
+        accessibilityGranted = json['accessibilityGranted'] == true;
+        dockHidden = json['dockHidden'] == true;
+        this.autoFillWindows = json['autoFillWindows'] != false;
         lastError = null;
         _startHeartbeat();
         return virtualActive;
@@ -332,23 +426,46 @@ class YoseiDisplayClient {
     return false;
   }
 
+  /// Sends an immediate heartbeat to refresh the helper watchdog TTL and
+  /// returns whether the virtual display is currently active on the Mac.
+  Future<bool?> sendHeartbeat({int ttlSeconds = 300}) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final uri = Uri.http('$host:$port', '/heartbeat');
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 3));
+      final payload = utf8.encode(jsonEncode({'ttlSeconds': ttlSeconds}));
+      req.headers.contentType = ContentType.json;
+      req.contentLength = payload.length;
+      req.add(payload);
+      final resp = await req.close().timeout(const Duration(seconds: 3));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        final isActive = json['active'] == true;
+        helperReachable = true;
+        virtualActive = isActive;
+        if (isActive) {
+          activeWidth = (json['width'] as int?) ?? activeWidth;
+          activeHeight = (json['height'] as int?) ?? activeHeight;
+          activeDisplayIndex = json['displayIndex'] as int?;
+        }
+        return isActive;
+      }
+    } catch (_) {
+      // Ignore transient network drops; next heartbeat retries
+    } finally {
+      client.close(force: true);
+    }
+    return null;
+  }
+
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 20), (_) async {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-      try {
-        final uri = Uri.http('$host:$port', '/heartbeat');
-        final req = await client.postUrl(uri).timeout(const Duration(seconds: 3));
-        final payload = utf8.encode(jsonEncode({'ttlSeconds': 60}));
-        req.headers.contentType = ContentType.json;
-        req.contentLength = payload.length;
-        req.add(payload);
-        final resp = await req.close().timeout(const Duration(seconds: 3));
-        await resp.drain();
-      } catch (_) {
-        // Ignore transient network drops; next heartbeat retries
-      } finally {
-        client.close(force: true);
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 25), (_) async {
+      final wasActive = virtualActive;
+      final isActive = await sendHeartbeat(ttlSeconds: 300);
+      if (wasActive && isActive == false) {
+        onVirtualDisplayLost?.call();
       }
     });
   }
@@ -402,6 +519,87 @@ class YoseiDisplayClient {
       await Future.delayed(const Duration(milliseconds: 350));
     }
     return false;
+  }
+
+  Future<List<MacAppItem>> fetchApps() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final uri = Uri.http('$host:$port', '/apps');
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 3));
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        helperReachable = true;
+        accessibilityGranted = json['accessibilityGranted'] == true;
+        dockHidden = json['dockHidden'] == true;
+        autoFillWindows = json['autoFillWindows'] != false;
+        final list = (json['apps'] as List<dynamic>? ?? const []);
+        return list
+            .whereType<Map<String, dynamic>>()
+            .map(MacAppItem.fromJson)
+            .where((a) => a.bundleId.isNotEmpty)
+            .toList();
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+    return const [];
+  }
+
+  Future<bool> activateApp(String bundleId, {bool? fillScreen}) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final uri = Uri.http('$host:$port', '/apps/activate');
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 3));
+      final payload = utf8.encode(jsonEncode({
+        'bundleId': bundleId,
+        if (fillScreen != null) 'fillScreen': fillScreen,
+      }));
+      req.headers.contentType = ContentType.json;
+      req.contentLength = payload.length;
+      req.add(payload);
+      final resp = await req.close().timeout(const Duration(seconds: 3));
+      await resp.drain();
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<bool> fillFrontWindow() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final uri = Uri.http('$host:$port', '/window/fill');
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 3));
+      req.contentLength = 0;
+      final resp = await req.close().timeout(const Duration(seconds: 3));
+      await resp.drain();
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<bool> openAccessibilitySettings() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final uri = Uri.http('$host:$port', '/accessibility/open');
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 3));
+      req.contentLength = 0;
+      final resp = await req.close().timeout(const Duration(seconds: 3));
+      await resp.drain();
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<void> teardown() async {

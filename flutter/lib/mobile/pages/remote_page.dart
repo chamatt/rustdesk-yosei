@@ -113,10 +113,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _yoseiPillExpanded = true;
   bool _yoseiAutoFit = true;
   bool _yoseiEdgeToEdge = true;
+  bool _yoseiHideDock = true;
+  bool _yoseiAutoFillWindows = true;
+  bool _yoseiDockOpen = false;
+  bool _yoseiDockLoading = false;
+  List<MacAppItem> _yoseiMacApps = const [];
   YoseiDisplayMode _yoseiMode = YoseiDisplayMode.beside;
   YoseiDensity _yoseiDensity = YoseiDensity.balanced;
   Timer? _yoseiResizeDebounce;
+  Timer? _yoseiPillAutoCollapseTimer;
+  Timer? _yoseiPostSyncStyleTimer;
   Size? _yoseiLastLogicalSize;
+  bool _yoseiUserToggledPill = false;
+  bool _iosKeyboardShownForEdit = false;
+  final RxInt _yoseiContentVersion = 0.obs;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -162,6 +172,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (isIOS) {
       _yoseiAutoFit = YoseiPrefs.autoFit;
       _yoseiEdgeToEdge = YoseiPrefs.edgeToEdge;
+      _yoseiHideDock = YoseiPrefs.hideDock;
+      _yoseiAutoFillWindows = YoseiPrefs.autoFillWindows;
       _yoseiMode = YoseiPrefs.displayMode;
       _yoseiDensity = YoseiPrefs.density;
       final helperHost = YoseiPrefs.resolveHelperHostForPeer(widget.id);
@@ -169,12 +181,31 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _yoseiHelper = YoseiDisplayClient(
           host: helperHost,
           port: YoseiPrefs.helperPort,
+          onVirtualDisplayLost: () {
+            if (mounted && _yoseiAutoFit) {
+              _syncYoseiVirtualDisplay(force: true);
+            }
+          },
         );
       }
     }
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
-      if (isIOS && _yoseiAutoFit) {
-        _syncYoseiVirtualDisplay();
+      if (isIOS) {
+        unawaited(() async {
+          await bind.sessionSetViewStyle(
+              sessionId: sessionId, value: kRemoteViewStyleAdaptive);
+          await gFFI.canvasModel.updateViewStyle();
+        }());
+        if (_yoseiAutoFit) {
+          _syncYoseiVirtualDisplay();
+        }
+        _yoseiPillAutoCollapseTimer?.cancel();
+        _yoseiPillAutoCollapseTimer =
+            Timer(const Duration(milliseconds: 3200), () {
+          if (mounted && !_yoseiUserToggledPill && _yoseiPillExpanded && !_showEdit) {
+            setState(() => _yoseiPillExpanded = false);
+          }
+        });
       }
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
@@ -226,6 +257,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
     _yoseiResizeDebounce?.cancel();
+    _yoseiPillAutoCollapseTimer?.cancel();
+    _yoseiPostSyncStyleTimer?.cancel();
     if (_yoseiHelper != null) {
       unawaited(_yoseiHelper!.teardown());
     }
@@ -259,9 +292,54 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (isIOS &&
+        (state == AppLifecycleState.inactive ||
+            state == AppLifecycleState.paused)) {
+      if (_yoseiHelper != null && _yoseiHelper!.virtualActive) {
+        unawaited(_yoseiHelper!.sendHeartbeat(ttlSeconds: 300));
+      }
+      return;
+    }
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+      if (isIOS) {
+        unawaited(_handleYoseiAppResumed());
+      }
     }
+  }
+
+  Future<void> _handleYoseiAppResumed() async {
+    if (!mounted) return;
+    await bind.sessionSetViewStyle(
+        sessionId: sessionId, value: kRemoteViewStyleAdaptive);
+    await gFFI.canvasModel.updateViewStyle();
+    if (_yoseiAutoFit && _yoseiHelper != null) {
+      final stillActive = await _yoseiHelper!.sendHeartbeat(ttlSeconds: 300);
+      if (!mounted) return;
+      if (stillActive != true) {
+        await _syncYoseiVirtualDisplay(force: true);
+      } else {
+        final curSize = _computeYoseiViewportSize();
+        final expected =
+            YoseiDisplayClient.computeTargetResolution(curSize, _yoseiDensity);
+        final matchesHelper = _yoseiHelper!.activeWidth != null &&
+            _yoseiHelper!.activeHeight != null &&
+            (_yoseiHelper!.activeWidth! - expected.width.toInt()).abs() <= 4 &&
+            (_yoseiHelper!.activeHeight! - expected.height.toInt()).abs() <= 4;
+        if (!matchesHelper) {
+          await _syncYoseiVirtualDisplay(force: true);
+        } else {
+          await _yoseiHelper!.switchRustDeskToVirtualDisplay(gFFI);
+        }
+      }
+    }
+    if (!mounted) return;
+    setState(() {});
+    _yoseiPostSyncStyleTimer?.cancel();
+    _yoseiPostSyncStyleTimer = Timer(const Duration(milliseconds: 600), () {
+      if (!mounted) return;
+      gFFI.canvasModel.updateViewStyle();
+    });
   }
 
   // For client side
@@ -330,12 +408,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // https://github.com/flutter/flutter/issues/39900
       // https://github.com/rustdesk/rustdesk/discussions/11843#discussioncomment-13499698 - Virtual keyboard issue
       if (isIOS) {
+        if (_showEdit && _iosKeyboardShownForEdit) {
+          _showEdit = false;
+          _iosKeyboardShownForEdit = false;
+        }
         _iosKeyboardWorkaroundTimer?.cancel();
         _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 100), () {
-          if (!mounted || gFFI.chatModel.inputNode.hasFocus) return;
+          if (!mounted || _showEdit || gFFI.chatModel.inputNode.hasFocus) return;
           _physicalFocusNode.unfocus();
           _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 50), () {
-            if (!mounted || gFFI.chatModel.inputNode.hasFocus) return;
+            if (!mounted || _showEdit || gFFI.chatModel.inputNode.hasFocus) return;
             _physicalFocusNode.requestFocus();
           });
         });
@@ -343,8 +425,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     } else {
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosKeyboardWorkaroundTimer = null;
+      if (isIOS && _showEdit) {
+        _iosKeyboardShownForEdit = true;
+      }
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        if (!mounted || !_showEdit) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -497,10 +583,32 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void _openKeyboardUnlocked() {
     inputModel.keyboardInputAllowed = true;
+    _iosKeyboardWorkaroundTimer?.cancel();
+    _iosKeyboardWorkaroundTimer = null;
+    _iosKeyboardShownForEdit = false;
     gFFI.invokeMethod("enable_soft_keyboard", true);
     // destroy first, so that our _value trick can work
     _value = initText;
     _textController.text = _value;
+    _textController.selection =
+        TextSelection.collapsed(offset: _textController.text.length);
+    if (isIOS) {
+      _timer?.cancel();
+      setState(() => _showEdit = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_showEdit) return;
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: SystemUiOverlay.values);
+        _mobileFocusNode.requestFocus();
+      });
+      _timer = Timer(const Duration(milliseconds: 80), () {
+        if (!mounted || !_showEdit) return;
+        if (!_mobileFocusNode.hasFocus) {
+          _mobileFocusNode.requestFocus();
+        }
+      });
+      return;
+    }
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
@@ -516,6 +624,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  /// Stable logical viewport size for the Yosei virtual display (ignores
+  /// transient soft-keyboard `viewInsets.bottom` so opening the keyboard never
+  /// resizes the Mac display).
+  Size _computeYoseiViewportSize() {
+    final mq = MediaQuery.of(context);
+    final isPortrait = mq.size.height > mq.size.width;
+    final w = mq.size.width - mq.padding.left - mq.padding.right;
+    double h = mq.size.height;
+    if (_yoseiEdgeToEdge) {
+      if (isPortrait) {
+        h -= mq.padding.top;
+      }
+    } else {
+      h -= mq.padding.top + mq.padding.bottom;
+    }
+    return Size(w < 0 ? 0 : w, h < 0 ? 0 : h);
+  }
 
   Future<void> _syncYoseiVirtualDisplay({bool force = false}) async {
     if (!isIOS || !mounted || _yoseiHelper == null) return;
@@ -524,10 +649,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (mounted) setState(() {});
       return;
     }
-    final canvasSize = gFFI.canvasModel.getSize();
-    final size = (canvasSize.width >= 100 && canvasSize.height >= 100)
-        ? canvasSize
-        : MediaQuery.of(context).size;
+    final size = _computeYoseiViewportSize();
     if (size.width < 100 || size.height < 100) return;
     if (!force &&
         _yoseiLastLogicalSize != null &&
@@ -541,10 +663,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       logicalScreenSize: size,
       density: _yoseiDensity,
       mode: _yoseiMode,
+      hideDock: _yoseiHideDock,
+      autoFillWindows: _yoseiAutoFillWindows,
       refreshRate: 60,
     );
     if (ok && mounted) {
       await _yoseiHelper!.switchRustDeskToVirtualDisplay(gFFI);
+      // macOS finishes HiDPI 1x -> 2x mode transition ~1–2s after creation;
+      // re-sync canvas scale once the final 2x display rect arrives.
+      _yoseiPostSyncStyleTimer?.cancel();
+      _yoseiPostSyncStyleTimer = Timer(const Duration(milliseconds: 1400), () {
+        if (!mounted) return;
+        gFFI.canvasModel.updateViewStyle();
+        Timer(const Duration(milliseconds: 1400), () {
+          if (!mounted) return;
+          gFFI.canvasModel.updateViewStyle();
+        });
+      });
     }
     if (mounted) setState(() {});
   }
@@ -566,6 +701,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _dismissSoftKeyboard() {
+    _timer?.cancel();
+    _iosKeyboardShownForEdit = false;
     setState(() {
       _showEdit = false;
     });
@@ -574,8 +711,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
   }
 
-  Widget _buildYoseiIOSPage(BuildContext context, bool keyboardIsVisible) {
-    final content = OrientationBuilder(builder: (ctx, orientation) {
+  Future<void> _refreshYoseiApps() async {
+    if (_yoseiHelper == null || !mounted) return;
+    setState(() => _yoseiDockLoading = true);
+    final apps = await _yoseiHelper!.fetchApps();
+    if (!mounted) return;
+    setState(() {
+      _yoseiMacApps = apps;
+      _yoseiDockLoading = false;
+    });
+  }
+
+  void _toggleYoseiDock() {
+    final next = !_yoseiDockOpen;
+    if (next && (_showEdit || keyboardVisibilityController.isVisible)) {
+      _dismissSoftKeyboard();
+    }
+    setState(() => _yoseiDockOpen = next);
+    if (next) {
+      unawaited(_refreshYoseiApps());
+    }
+  }
+
+  Widget _buildYoseiRemoteCanvas() {
+    return OrientationBuilder(builder: (ctx, orientation) {
       if (_currentOrientation != orientation) {
         Timer(const Duration(milliseconds: 200), () {
           if (!mounted) return;
@@ -597,6 +756,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             : YoseiMultiTouchLayer(
                 sessionId: sessionId,
                 onToggleControls: () {
+                  _yoseiUserToggledPill = true;
+                  _yoseiPillAutoCollapseTimer?.cancel();
                   setState(() => _yoseiPillExpanded = !_yoseiPillExpanded);
                 },
                 child: RawTouchGestureDetectorRegion(
@@ -613,7 +774,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             )
           : SafeArea(child: mobileBody);
     });
+  }
 
+  Widget _buildYoseiIOSPage(BuildContext context, bool keyboardIsVisible) {
     return WillPopScope(
       onWillPop: () async {
         clientClose(sessionId, gFFI);
@@ -623,28 +786,62 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         backgroundColor: YoseiColors.bg,
         resizeToAvoidBottomInset: true,
         body: Obx(
-          () => Stack(
-            fit: StackFit.expand,
-            children: [
-              getRawPointerAndKeyBody(Overlay(
-                initialEntries: [
-                  OverlayEntry(builder: (context) {
-                    return Container(
-                      color: YoseiColors.bg,
-                      child: content,
-                    );
-                  }),
-                ],
-              )),
+          () => getRawPointerAndKeyBody(
+            Stack(
+              fit: StackFit.expand,
+              children: [
+                Overlay(
+                  initialEntries: [
+                    OverlayEntry(builder: (context) {
+                      return Obx(() {
+                        // Touch reactive version so edge-to-edge/mouse toggles rebuild cleanly.
+                        final _ = _yoseiContentVersion.value;
+                        return Container(
+                          color: YoseiColors.bg,
+                          child: _buildYoseiRemoteCanvas(),
+                        );
+                      });
+                    }),
+                  ],
+                ),
+                // Mount iOS soft-keyboard TextFormField outside Overlay so setState(_showEdit = true)
+                // mounts it immediately and _mobileFocusNode.requestFocus() presents UIKit's keyboard.
+                if (_showEdit)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 1,
+                    height: 1,
+                    child: IgnorePointer(
+                      child: Opacity(
+                        opacity: 0.0,
+                        child: TextFormField(
+                          textInputAction: TextInputAction.newline,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          autofocus: true,
+                          focusNode: _mobileFocusNode,
+                          maxLines: null,
+                          controller: _textController,
+                          keyboardType: TextInputType.multiline,
+                          keyboardAppearance: Brightness.dark,
+                          onChanged: handleSoftKeyboardInput,
+                        ),
+                      ),
+                    ),
+                  ),
               if (gFFI.ffiModel.pi.isSet.isTrue &&
                   gFFI.ffiModel.pi.displays.isNotEmpty)
                 YoseiSessionPill(
                   expanded: _yoseiPillExpanded,
                   touchMode: gFFI.ffiModel.touchMode,
                   keyboardOpen: keyboardIsVisible || _showEdit,
+                  dockOpen: _yoseiDockOpen,
                   virtualDisplayActive: _yoseiHelper?.virtualActive ?? false,
                   displayBadge: _yoseiDisplayBadge(),
                   onToggleExpanded: () {
+                    _yoseiUserToggledPill = true;
+                    _yoseiPillAutoCollapseTimer?.cancel();
                     setState(() => _yoseiPillExpanded = !_yoseiPillExpanded);
                   },
                   onToggleTouchMode: () {
@@ -653,7 +850,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     bind.mainSetLocalOption(key: kOptionTouchMode, value: v);
                     setState(() {});
                   },
+                  onToggleDock: _toggleYoseiDock,
                   onToggleKeyboard: () {
+                    if (_yoseiDockOpen) {
+                      setState(() => _yoseiDockOpen = false);
+                    }
                     if (keyboardIsVisible || _showEdit) {
                       _dismissSoftKeyboard();
                     } else {
@@ -666,12 +867,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       ffi: gFFI,
                       autoFitEnabled: _yoseiAutoFit,
                       edgeToEdgeEnabled: _yoseiEdgeToEdge,
+                      hideDockEnabled: _yoseiHideDock,
+                      autoFillWindowsEnabled: _yoseiAutoFillWindows,
                       displayMode: _yoseiMode,
                       density: _yoseiDensity,
                       helperClient: _yoseiHelper,
                       onUpdateDisplayConfig: ({
                         bool? autoFit,
                         bool? edgeToEdge,
+                        bool? hideDock,
+                        bool? autoFillWindows,
                         YoseiDisplayMode? mode,
                         YoseiDensity? density,
                       }) async {
@@ -682,6 +887,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         if (edgeToEdge != null) {
                           _yoseiEdgeToEdge = edgeToEdge;
                           await YoseiPrefs.setEdgeToEdge(edgeToEdge);
+                          _yoseiContentVersion.value++;
+                        }
+                        if (hideDock != null) {
+                          _yoseiHideDock = hideDock;
+                          await YoseiPrefs.setHideDock(hideDock);
+                        }
+                        if (autoFillWindows != null) {
+                          _yoseiAutoFillWindows = autoFillWindows;
+                          await YoseiPrefs.setAutoFillWindows(autoFillWindows);
                         }
                         if (mode != null) {
                           _yoseiMode = mode;
@@ -725,8 +939,93 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     sessionId: sessionId,
                     onDismissKeyboard: _dismissSoftKeyboard,
                   ),
+                )
+              else if (_yoseiDockOpen && _yoseiHelper != null)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: YoseiVirtualDock(
+                    apps: _yoseiMacApps,
+                    loading: _yoseiDockLoading,
+                    accessibilityGranted:
+                        _yoseiHelper?.accessibilityGranted ?? false,
+                    onSelectApp: (app) async {
+                      await _yoseiHelper?.activateApp(
+                        app.bundleId,
+                        fillScreen: _yoseiAutoFillWindows,
+                      );
+                      if (mounted) {
+                        setState(() => _yoseiDockOpen = false);
+                      }
+                    },
+                    onSpotlight: () {
+                      setState(() => _yoseiDockOpen = false);
+                      sendMacShortcut(sessionId, 'VK_SPACE', command: true);
+                    },
+                    onFillWindow: () async {
+                      final ok = await _yoseiHelper?.fillFrontWindow() ?? false;
+                      if (!ok && mounted) {
+                        await _yoseiHelper?.openAccessibilitySettings();
+                      }
+                      if (mounted) {
+                        setState(() => _yoseiDockOpen = false);
+                      }
+                    },
+                    onRefresh: _refreshYoseiApps,
+                    onClose: () => setState(() => _yoseiDockOpen = false),
+                  ),
+                )
+              else if (gFFI.ffiModel.pi.isSet.isTrue &&
+                  gFFI.ffiModel.pi.displays.isNotEmpty &&
+                  _yoseiHelper != null &&
+                  _yoseiHelper!.virtualActive)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: MediaQuery.of(context).padding.bottom > 8 ? 6 : 8,
+                  child: Center(
+                    child: GestureDetector(
+                      onTap: _toggleYoseiDock,
+                      onVerticalDragEnd: (details) {
+                        if ((details.primaryVelocity ?? 0) < -120) {
+                          _toggleYoseiDock();
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0x7A12151D),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: YoseiColors.borderStrong,
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.apps_rounded,
+                                size: 12,
+                                color: YoseiColors.bronze.withOpacity(0.9)),
+                            const SizedBox(width: 5),
+                            const Text(
+                              'Dock',
+                              style: TextStyle(
+                                color: YoseiColors.textSecondary,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
             ],
+            ),
           ),
         ),
       ),
@@ -969,9 +1268,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget getBodyForMobile() {
     return Container(
         color: isIOS ? YoseiColors.bg : MyTheme.canvasColor,
-        child: Stack(fit: StackFit.expand, children: () {
-          final paints = [
-            ImagePaint(ffiModel: gFFI.ffiModel),
+        child: Stack(children: () {
+          final paints = <Widget>[
+            Positioned.fill(child: ImagePaint(ffiModel: gFFI.ffiModel)),
             Positioned(
               top: 10,
               right: 10,
@@ -986,39 +1285,40 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       (_showEdit || chatKeyboardRequested),
                   showGestureHelp: _showGestureHelp);
             }),
-            SizedBox(
-              width: 0,
-              height: 0,
-              child: !_showEdit
-                  ? Container()
-                  : TextFormField(
-                      textInputAction: TextInputAction.newline,
-                      autocorrect: false,
-                      // Flutter 3.16.9 Android.
-                      // `enableSuggestions` causes secure keyboard to be shown.
-                      // https://github.com/flutter/flutter/issues/139143
-                      // https://github.com/flutter/flutter/issues/146540
-                      // enableSuggestions: false,
-                      autofocus: true,
-                      focusNode: _mobileFocusNode,
-                      maxLines: null,
-                      controller: _textController,
-                      // trick way to make backspace work always
-                      keyboardType: TextInputType.multiline,
-                      // `onChanged` may be called depending on the input method if this widget is wrapped in
-                      // `Focus(onKeyEvent: ..., child: ...)`
-                      // For `Backspace` button in the soft keyboard:
-                      // en/fr input method:
-                      //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
-                      //      2. The button will trigger `onKeyEvent` if the text field is empty.
-                      // ko/zh/ja input method: the button will trigger `onKeyEvent`
-                      //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: handleSoftKeyboardInput,
-                    ).workaroundFreezeLinuxMint(),
-            ),
+            if (!isIOS)
+              SizedBox(
+                width: 0,
+                height: 0,
+                child: !_showEdit
+                    ? Container()
+                    : TextFormField(
+                        textInputAction: TextInputAction.newline,
+                        autocorrect: false,
+                        // Flutter 3.16.9 Android.
+                        // `enableSuggestions` causes secure keyboard to be shown.
+                        // https://github.com/flutter/flutter/issues/139143
+                        // https://github.com/flutter/flutter/issues/146540
+                        // enableSuggestions: false,
+                        autofocus: true,
+                        focusNode: _mobileFocusNode,
+                        maxLines: null,
+                        controller: _textController,
+                        // trick way to make backspace work always
+                        keyboardType: TextInputType.multiline,
+                        // `onChanged` may be called depending on the input method if this widget is wrapped in
+                        // `Focus(onKeyEvent: ..., child: ...)`
+                        // For `Backspace` button in the soft keyboard:
+                        // en/fr input method:
+                        //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
+                        //      2. The button will trigger `onKeyEvent` if the text field is empty.
+                        // ko/zh/ja input method: the button will trigger `onKeyEvent`
+                        //                     and the event will not popup if `KeyEventResult.handled` is returned.
+                        onChanged: handleSoftKeyboardInput,
+                      ).workaroundFreezeLinuxMint(),
+              ),
           ];
           if (showCursorPaint) {
-            paints.add(CursorPaint(widget.id));
+            paints.add(Positioned.fill(child: CursorPaint(widget.id)));
           }
           if (gFFI.ffiModel.touchMode) {
             paints.add(FloatingMouse(
@@ -1088,6 +1388,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final y = size.height;
     final mobileActionMenus = _getMobileActionMenus();
     final menus = toolbarControls(context, id, gFFI);
+    if (isIOS) {
+      await showYoseiAllToolsSheet(
+        context: context,
+        items: [...mobileActionMenus, ...menus],
+      );
+      return;
+    }
 
     final List<PopupMenuEntry<int>> more = [
       ...mobileActionMenus
@@ -1486,10 +1793,31 @@ class ImagePaint extends StatelessWidget {
       }
     }
     final adjust = c.getAdjustY();
+    final img = m.image;
+    double drawScale = s;
+    double drawX = s == 0 ? 0 : c.x / s;
+    double drawY = s == 0 ? 0 : (c.y + adjust) / s;
+    if (isIOS && img != null && c.size.width > 0 && c.size.height > 0) {
+      final dw = c.getDisplayWidth();
+      final dh = c.getDisplayHeight();
+      final mismatch =
+          (img.width - dw).abs() > 16 || (img.height - dh).abs() > 16;
+      if (mismatch && c.viewStyle.style == kRemoteViewStyleAdaptive) {
+        final s1 = c.size.width / img.width;
+        final s2 = c.size.height / img.height;
+        drawScale = s1 < s2 ? s1 : s2;
+        if (drawScale > 0) {
+          drawX = ((c.size.width - img.width * drawScale) / 2) / drawScale;
+          drawY =
+              (((c.size.height - img.height * drawScale) / 2) + adjust) /
+                  drawScale;
+        }
+      }
+    }
     return SizedBox.expand(
       child: CustomPaint(
         painter: ImagePainter(
-            image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+            image: img, x: drawX, y: drawY, scale: drawScale),
       ),
     );
   }
@@ -1561,7 +1889,7 @@ void showOptions(
           allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value))) {
     final cur = pi.currentDisplay;
     final children = <Widget>[];
-    final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
+    final isDarkTheme = isIOS || MyTheme.currentThemeMode() == ThemeMode.dark;
     final numColorSelected = Colors.white;
     final numColorUnselected = isDarkTheme ? Colors.grey : Colors.black87;
     // We can't use `Theme.of(context).primaryColor` here, the color is:
@@ -1599,7 +1927,7 @@ void showOptions(
         )));
   }
   if (displays.isNotEmpty) {
-    displays.add(const Divider(color: MyTheme.border));
+    displays.add(Divider(color: isIOS ? YoseiColors.border : MyTheme.border));
   }
 
   List<TRadioMenu<String>> viewStyleRadios =
@@ -1651,7 +1979,7 @@ void showOptions(
       Obx(() => viewStyle.value == kRemoteViewStyleCustom
           ? MobileCustomScaleControls(ffi: gFFI)
           : const SizedBox.shrink()),
-      const Divider(color: MyTheme.border),
+      Divider(color: isIOS ? YoseiColors.border : MyTheme.border),
       for (var e in imageQualityRadios)
         Obx(() => getRadio<String>(
             e.child,
@@ -1663,7 +1991,7 @@ void showOptions(
                     if (v != null) imageQuality.value = v;
                   }
                 : null)),
-      const Divider(color: MyTheme.border),
+      Divider(color: isIOS ? YoseiColors.border : MyTheme.border),
       for (var e in codecRadios)
         Obx(() => getRadio<String>(
             e.child,
@@ -1675,7 +2003,7 @@ void showOptions(
                     if (v != null) codec.value = v;
                   }
                 : null)),
-      if (codecRadios.isNotEmpty) const Divider(color: MyTheme.border),
+      if (codecRadios.isNotEmpty) Divider(color: isIOS ? YoseiColors.border : MyTheme.border),
     ];
     final rxCursorToggleValues = cursorToggles.map((e) => e.value.obs).toList();
     final cursorTogglesList = cursorToggles
@@ -1712,7 +2040,7 @@ void showOptions(
         .toList();
     final toggles = [
       ...cursorTogglesList,
-      if (cursorToggles.isNotEmpty) const Divider(color: MyTheme.border),
+      if (cursorToggles.isNotEmpty) Divider(color: isIOS ? YoseiColors.border : MyTheme.border),
       ...displayTogglesList,
     ];
 
@@ -1753,7 +2081,7 @@ void showOptions(
       ));
     }
     if (popupDialogMenus.isNotEmpty) {
-      popupDialogMenus.add(const Divider(color: MyTheme.border));
+      popupDialogMenus.add(Divider(color: isIOS ? YoseiColors.border : MyTheme.border));
     }
 
     return CustomAlertDialog(

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../common.dart';
+import '../../common/widgets/toolbar.dart';
 import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
@@ -16,11 +17,13 @@ class YoseiSessionPill extends StatelessWidget {
   final bool expanded;
   final bool touchMode;
   final bool keyboardOpen;
+  final bool dockOpen;
   final bool virtualDisplayActive;
   final String displayBadge;
   final VoidCallback onToggleExpanded;
   final VoidCallback onToggleTouchMode;
   final VoidCallback onToggleKeyboard;
+  final VoidCallback onToggleDock;
   final VoidCallback onOpenScreens;
   final VoidCallback onOpenActions;
   final VoidCallback onDisconnect;
@@ -30,11 +33,13 @@ class YoseiSessionPill extends StatelessWidget {
     required this.expanded,
     required this.touchMode,
     required this.keyboardOpen,
+    required this.dockOpen,
     required this.virtualDisplayActive,
     required this.displayBadge,
     required this.onToggleExpanded,
     required this.onToggleTouchMode,
     required this.onToggleKeyboard,
+    required this.onToggleDock,
     required this.onOpenScreens,
     required this.onOpenActions,
     required this.onDisconnect,
@@ -45,7 +50,11 @@ class YoseiSessionPill extends StatelessWidget {
     final padding = MediaQuery.of(context).padding;
     final isLandscape =
         MediaQuery.of(context).orientation == Orientation.landscape;
-    final topOffset = isLandscape ? 10.0 : (padding.top > 20 ? padding.top + 4 : 12.0);
+    final topOffset = isLandscape
+        ? (expanded ? 10.0 : 4.0)
+        : (padding.top > 20
+            ? (expanded ? padding.top + 4 : padding.top - 2)
+            : 10.0);
 
     return Positioned(
       top: topOffset,
@@ -71,14 +80,14 @@ class YoseiSessionPill extends StatelessWidget {
       },
       child: YoseiGlass(
         borderRadius: 999,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        color: const Color(0x9912151D),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+        color: const Color(0x8A12151D),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 6,
-              height: 6,
+              width: 5.5,
+              height: 5.5,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: virtualDisplayActive
@@ -137,6 +146,15 @@ class YoseiSessionPill extends StatelessWidget {
               },
             ),
             const SizedBox(width: 4),
+            _PillIconButton(
+              icon: Icons.dock_rounded,
+              active: dockOpen,
+              tooltip: 'Mac Dock',
+              onTap: () {
+                HapticFeedback.selectionClick();
+                onToggleDock();
+              },
+            ),
             _PillIconButton(
               icon: keyboardOpen
                   ? Icons.keyboard_hide_rounded
@@ -204,6 +222,7 @@ class _PillIconButton extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: InkWell(
+        canRequestFocus: false,
         onTap: onTap,
         borderRadius: BorderRadius.circular(999),
         child: Container(
@@ -244,6 +263,7 @@ class _PillChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return InkWell(
+      canRequestFocus: false,
       onTap: onTap,
       borderRadius: BorderRadius.circular(999),
       child: Container(
@@ -328,6 +348,7 @@ class _YoseiMacKeyboardBarState extends State<YoseiMacKeyboardBar> {
         color: active ? YoseiColors.bronze : const Color(0xFF232734),
         borderRadius: BorderRadius.circular(9),
         child: InkWell(
+          canRequestFocus: false,
           borderRadius: BorderRadius.circular(9),
           onTap: () {
             HapticFeedback.lightImpact();
@@ -376,9 +397,12 @@ class _YoseiMacKeyboardBarState extends State<YoseiMacKeyboardBar> {
     final im = widget.inputModel;
     final sid = widget.sessionId;
 
-    return YoseiGlass(
-      borderRadius: 0,
-      color: const Color(0xEB101219),
+    return Focus(
+      canRequestFocus: false,
+      descendantsAreFocusable: false,
+      child: YoseiGlass(
+        borderRadius: 0,
+        color: const Color(0xEB101219),
       border: const Border(
         top: BorderSide(color: YoseiColors.borderStrong, width: 0.75),
       ),
@@ -446,6 +470,7 @@ class _YoseiMacKeyboardBarState extends State<YoseiMacKeyboardBar> {
           ),
         ],
       ),
+      ),
     );
   }
 }
@@ -457,12 +482,16 @@ Future<void> showYoseiScreensSheet({
   required FFI ffi,
   required bool autoFitEnabled,
   required bool edgeToEdgeEnabled,
+  required bool hideDockEnabled,
+  required bool autoFillWindowsEnabled,
   required YoseiDisplayMode displayMode,
   required YoseiDensity density,
   required YoseiDisplayClient? helperClient,
   required Future<void> Function({
     bool? autoFit,
     bool? edgeToEdge,
+    bool? hideDock,
+    bool? autoFillWindows,
     YoseiDisplayMode? mode,
     YoseiDensity? density,
   }) onUpdateDisplayConfig,
@@ -477,6 +506,8 @@ Future<void> showYoseiScreensSheet({
     builder: (ctx) {
       bool autoFit = autoFitEnabled;
       bool edgeToEdge = edgeToEdgeEnabled;
+      bool hideDock = hideDockEnabled;
+      bool autoFill = autoFillWindowsEnabled;
       YoseiDisplayMode mode = displayMode;
       YoseiDensity curDensity = density;
       bool busy = false;
@@ -486,16 +517,21 @@ Future<void> showYoseiScreensSheet({
           final displays = ffi.ffiModel.pi.displays;
           final currentDisp = ffi.ffiModel.pi.currentDisplay;
           final helperConnected = helperClient?.helperReachable ?? false;
+          final axGranted = helperClient?.accessibilityGranted ?? false;
 
           Future<void> applyChange({
             bool? newAutoFit,
             bool? newEdge,
+            bool? newHideDock,
+            bool? newAutoFill,
             YoseiDisplayMode? newMode,
             YoseiDensity? newDensity,
           }) async {
             setModalState(() {
               if (newAutoFit != null) autoFit = newAutoFit;
               if (newEdge != null) edgeToEdge = newEdge;
+              if (newHideDock != null) hideDock = newHideDock;
+              if (newAutoFill != null) autoFill = newAutoFill;
               if (newMode != null) mode = newMode;
               if (newDensity != null) curDensity = newDensity;
               busy = true;
@@ -503,6 +539,8 @@ Future<void> showYoseiScreensSheet({
             await onUpdateDisplayConfig(
               autoFit: newAutoFit,
               edgeToEdge: newEdge,
+              hideDock: newHideDock,
+              autoFillWindows: newAutoFill,
               mode: newMode,
               density: newDensity,
             );
@@ -513,7 +551,7 @@ Future<void> showYoseiScreensSheet({
 
           return SafeArea(
             top: false,
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -674,6 +712,53 @@ Future<void> showYoseiScreensSheet({
                     value: edgeToEdge,
                     onChanged: (v) => applyChange(newEdge: v),
                   ),
+                  _SettingRow(
+                    title: 'Auto-Hide Mac Dock',
+                    subtitle: 'Hide cramped Mac Dock & use Yosei Virtual Dock',
+                    value: hideDock,
+                    onChanged: (v) => applyChange(newHideDock: v),
+                  ),
+                  _SettingRow(
+                    title: 'Auto-Fill App Windows',
+                    subtitle: 'Snap active Mac apps full-screen to iPhone',
+                    value: autoFill,
+                    onChanged: (v) => applyChange(newAutoFill: v),
+                  ),
+                  if (helperConnected && autoFill && !axGranted)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: YoseiColors.bronzeSoft,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                            color: YoseiColors.bronze.withOpacity(0.4)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.accessibility_new_rounded,
+                              color: YoseiColors.bronze, size: 18),
+                          const SizedBox(width: 10),
+                          const Expanded(
+                            child: Text(
+                              'Allow Accessibility for yoseidesk-helper on your Mac to auto-snap windows full screen.',
+                              style: TextStyle(
+                                color: YoseiColors.textPrimary,
+                                fontSize: 12,
+                                height: 1.3,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: () async {
+                              await helperClient?.openAccessibilitySettings();
+                            },
+                            child: const Text('Grant'),
+                          ),
+                        ],
+                      ),
+                    ),
 
                   if (displays.length > 1) ...[
                     const SizedBox(height: 12),
@@ -1050,4 +1135,380 @@ class _SettingRow extends StatelessWidget {
       ),
     );
   }
+}
+
+
+/// Native iOS frosted-glass Virtual Mac Dock powered live by `yoseidesk-helper`.
+class YoseiVirtualDock extends StatelessWidget {
+  final List<MacAppItem> apps;
+  final bool loading;
+  final bool accessibilityGranted;
+  final ValueChanged<MacAppItem> onSelectApp;
+  final VoidCallback onSpotlight;
+  final VoidCallback onFillWindow;
+  final VoidCallback onRefresh;
+  final VoidCallback onClose;
+
+  const YoseiVirtualDock({
+    super.key,
+    required this.apps,
+    required this.loading,
+    required this.accessibilityGranted,
+    required this.onSelectApp,
+    required this.onSpotlight,
+    required this.onFillWindow,
+    required this.onRefresh,
+    required this.onClose,
+  });
+
+  Widget _actionTile({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool accent = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: InkWell(
+        canRequestFocus: false,
+        borderRadius: BorderRadius.circular(14),
+        onTap: () {
+          HapticFeedback.lightImpact();
+          onTap();
+        },
+        child: SizedBox(
+          width: 54,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: accent ? YoseiColors.bronzeSoft : YoseiColors.card,
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(
+                    color: accent
+                        ? YoseiColors.bronze.withOpacity(0.55)
+                        : YoseiColors.borderStrong,
+                    width: 0.8,
+                  ),
+                ),
+                child: Icon(
+                  icon,
+                  size: 21,
+                  color: accent ? YoseiColors.bronze : YoseiColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: YoseiColors.textSecondary,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _appTile(MacAppItem app) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: InkWell(
+        canRequestFocus: false,
+        borderRadius: BorderRadius.circular(14),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          onSelectApp(app);
+        },
+        child: SizedBox(
+          width: 58,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(
+                    color: app.active
+                        ? YoseiColors.bronze
+                        : Colors.transparent,
+                    width: 1.5,
+                  ),
+                  color: app.active
+                      ? YoseiColors.bronzeSoft
+                      : Colors.white.withOpacity(0.04),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: app.iconBytes != null
+                      ? Image.memory(
+                          app.iconBytes!,
+                          width: 42,
+                          height: 42,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                        )
+                      : Center(
+                          child: Text(
+                            app.name.isNotEmpty
+                                ? app.name[0].toUpperCase()
+                                : '?',
+                            style: const TextStyle(
+                              color: YoseiColors.textPrimary,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 18,
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                app.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: app.active
+                      ? YoseiColors.textPrimary
+                      : YoseiColors.textSecondary,
+                  fontSize: 10,
+                  fontWeight: app.active ? FontWeight.w600 : FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Container(
+                width: 4,
+                height: 4,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: app.active
+                      ? YoseiColors.bronze
+                      : (app.running
+                          ? Colors.white.withOpacity(0.6)
+                          : Colors.transparent),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomPad = MediaQuery.of(context).padding.bottom;
+    return Focus(
+      canRequestFocus: false,
+      descendantsAreFocusable: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(12, 0, 12, bottomPad > 8 ? bottomPad : 12),
+        child: YoseiGlass(
+          borderRadius: 24,
+          color: const Color(0xE611141C),
+          padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  const SizedBox(width: 8),
+                  const Icon(Icons.apps_rounded,
+                      size: 14, color: YoseiColors.bronze),
+                  const SizedBox(width: 6),
+                  const Text(
+                    'Mac Dock',
+                    style: TextStyle(
+                      color: YoseiColors.textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.2,
+                    ),
+                  ),
+                  const Spacer(),
+                  InkWell(
+                    canRequestFocus: false,
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: onRefresh,
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.refresh_rounded,
+                          size: 15, color: YoseiColors.textSecondary),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  InkWell(
+                    canRequestFocus: false,
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: onClose,
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.keyboard_arrow_down_rounded,
+                          size: 18, color: YoseiColors.textSecondary),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 70,
+                child: loading && apps.isEmpty
+                    ? const Center(
+                        child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: YoseiColors.bronze,
+                          ),
+                        ),
+                      )
+                    : ListView(
+                        scrollDirection: Axis.horizontal,
+                        children: [
+                          _actionTile(
+                            icon: Icons.search_rounded,
+                            label: 'Spotlight',
+                            accent: true,
+                            onTap: onSpotlight,
+                          ),
+                          _actionTile(
+                            icon: Icons.open_in_full_rounded,
+                            label: 'Fill',
+                            onTap: onFillWindow,
+                          ),
+                          Container(
+                            width: 1,
+                            margin: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 10),
+                            color: YoseiColors.borderStrong,
+                          ),
+                          for (final app in apps) _appTile(app),
+                        ],
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Yosei-styled bottom sheet replacing the stock Material popup menu for all
+/// RustDesk session tools (`showActions`) on iOS.
+Future<void> showYoseiAllToolsSheet({
+  required BuildContext context,
+  required List<TTextMenu> items,
+}) {
+  return showModalBottomSheet(
+    context: context,
+    backgroundColor: YoseiColors.bgElevated,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+    ),
+    builder: (ctx) {
+      final maxHeight = MediaQuery.of(ctx).size.height * 0.72;
+      return SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 12),
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.2),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 14, 20, 10),
+                child: Text(
+                  'Session Tools',
+                  style: TextStyle(
+                    color: YoseiColors.textPrimary,
+                    fontSize: 19,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.4,
+                  ),
+                ),
+              ),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                  itemCount: items.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (_, index) {
+                    final item = items[index];
+                    return Material(
+                      color: YoseiColors.card,
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          Navigator.of(ctx).pop();
+                          item.onPressed?.call();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 14),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: YoseiColors.border),
+                          ),
+                          child: IconTheme(
+                            data: const IconThemeData(
+                              color: YoseiColors.bronze,
+                              size: 20,
+                            ),
+                            child: DefaultTextStyle(
+                              style: const TextStyle(
+                                color: YoseiColors.textPrimary,
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(child: item.child),
+                                  if (item.trailingIcon != null) ...[
+                                    const SizedBox(width: 12),
+                                    item.trailingIcon!,
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
 }

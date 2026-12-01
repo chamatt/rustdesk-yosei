@@ -493,7 +493,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
               }
               handleOsPasswordEditIcon(sessionId, ffi.dialogManager);
             },
-            icon: Icon(Icons.edit, color: isMobile ? MyTheme.accent : null),
+            icon: Icon(Icons.edit, color: isIOS ? Theme.of(context).colorScheme.primary : (isMobile ? MyTheme.accent : null)),
           ),
         ),
         onPressed: () => handleOsPasswordAction(sessionId, ffi.dialogManager),
@@ -739,7 +739,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
                   ffi.recordingModel.start
                       ? Icons.pause_circle_filled
                       : Icons.videocam_outlined,
-                  color: MyTheme.accent),
+                  color: isIOS ? Theme.of(context).colorScheme.primary : MyTheme.accent),
             )
           ],
         ),

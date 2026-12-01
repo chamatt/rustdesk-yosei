@@ -127,5 +127,90 @@ ThemeData buildYoseiIOSTheme(ThemeData base) {
         borderSide: const BorderSide(color: YoseiColors.bronze, width: 1.2),
       ),
     ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: YoseiColors.bgElevated,
+      surfaceTintColor: Colors.transparent,
+      elevation: 12,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: const BorderSide(color: YoseiColors.borderStrong, width: 0.8),
+      ),
+      textStyle: const TextStyle(
+        color: YoseiColors.textPrimary,
+        fontSize: 14,
+        fontWeight: FontWeight.w500,
+      ),
+    ),
+    listTileTheme: ListTileThemeData(
+      textColor: YoseiColors.textPrimary,
+      iconColor: YoseiColors.bronze,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return YoseiColors.primaryButtonFg;
+        }
+        return YoseiColors.textSecondary;
+      }),
+      trackColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return YoseiColors.bronze;
+        }
+        return YoseiColors.cardHover;
+      }),
+      trackOutlineColor: WidgetStateProperty.all(YoseiColors.borderStrong),
+    ),
+    checkboxTheme: CheckboxThemeData(
+      fillColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return YoseiColors.bronze;
+        }
+        return Colors.transparent;
+      }),
+      checkColor: WidgetStateProperty.all(YoseiColors.primaryButtonFg),
+      side: const BorderSide(color: YoseiColors.borderStrong, width: 1.3),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+    ),
+    radioTheme: RadioThemeData(
+      fillColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return YoseiColors.bronze;
+        }
+        return YoseiColors.textMuted;
+      }),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: YoseiColors.bronze,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+    ),
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: YoseiColors.primaryButtonBg,
+        foregroundColor: YoseiColors.primaryButtonFg,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: YoseiColors.textPrimary,
+        side: const BorderSide(color: YoseiColors.borderStrong),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(
+      color: YoseiColors.bronze,
+      linearTrackColor: YoseiColors.cardHover,
+    ),
+    sliderTheme: SliderThemeData(
+      activeTrackColor: YoseiColors.bronze,
+      inactiveTrackColor: YoseiColors.cardHover,
+      thumbColor: YoseiColors.primaryButtonBg,
+      overlayColor: YoseiColors.bronzeSoft,
+    ),
+    iconTheme: const IconThemeData(color: YoseiColors.textPrimary),
   );
 }

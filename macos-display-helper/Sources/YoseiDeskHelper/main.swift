@@ -1,8 +1,35 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import CoreGraphics
 import Darwin
 import CGVirtualDisplayBridge
+
+private final class CoreDockBridge {
+    private typealias GetAutoHideFn = @convention(c) () -> Bool
+    private typealias SetAutoHideFn = @convention(c) (Bool) -> Void
+
+    private static let handle = dlopen(
+        "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+        RTLD_LAZY
+    )
+    private static let getFn: GetAutoHideFn? = {
+        guard let h = handle, let s = dlsym(h, "CoreDockGetAutoHideEnabled") else { return nil }
+        return unsafeBitCast(s, to: GetAutoHideFn.self)
+    }()
+    private static let setFn: SetAutoHideFn? = {
+        guard let h = handle, let s = dlsym(h, "CoreDockSetAutoHideEnabled") else { return nil }
+        return unsafeBitCast(s, to: SetAutoHideFn.self)
+    }()
+
+    static var isAutoHideEnabled: Bool {
+        getFn?() ?? false
+    }
+
+    static func setAutoHideEnabled(_ enabled: Bool) {
+        setFn?(enabled)
+    }
+}
 
 struct DisplayRequest: Codable {
     var width: Int
@@ -11,6 +38,29 @@ struct DisplayRequest: Codable {
     var refreshRate: Double?
     var mode: String? // "beside" | "only"
     var ttlSeconds: Int?
+    var hideDock: Bool?
+    var autoFillWindows: Bool?
+}
+
+struct MacAppItem: Codable {
+    var name: String
+    var bundleId: String
+    var running: Bool
+    var active: Bool
+    var iconBase64: String?
+}
+
+struct AppsResponse: Codable {
+    var ok: Bool
+    var apps: [MacAppItem]
+    var accessibilityGranted: Bool
+    var dockHidden: Bool
+    var autoFillWindows: Bool
+}
+
+struct ActivateAppRequest: Codable {
+    var bundleId: String
+    var fillScreen: Bool?
 }
 
 struct DisplayInfo: Codable {
@@ -39,6 +89,9 @@ struct DisplayResponse: Codable {
     var mode: String?
     var hostname: String
     var displays: [DisplayInfo]
+    var accessibilityGranted: Bool?
+    var dockHidden: Bool?
+    var autoFillWindows: Bool?
 }
 
 final class VirtualDisplayManager {
@@ -48,13 +101,39 @@ final class VirtualDisplayManager {
     private var currentHiDPI: Bool = true
     private var currentMode: String = "beside"
     private var savedMainDisplayID: CGDirectDisplayID?
+    private var savedDockAutoHide: Bool?
+    private var hideDockRequested: Bool = true
+    private var autoFillWindowsEnabled: Bool = true
+    private var iconCache: [String: String] = [:]
+    private var workspaceObserver: NSObjectProtocol?
     private var lastHeartbeat: Date = .distantPast
-    private var ttlSeconds: TimeInterval = 60
+    private var ttlSeconds: TimeInterval = 300
     private var watchdogTimer: DispatchSourceTimer?
     private var serialCounter: UInt32 = (UInt32(Date().timeIntervalSince1970) & 0xFFFF) | 0x100
 
     init() {
         startWatchdog()
+        startWorkspaceObserver()
+    }
+
+    private func startWorkspaceObserver() {
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            guard let self = self,
+                  self.virtualDisplay != nil,
+                  self.autoFillWindowsEnabled,
+                  AXIsProcessTrusted() else {
+                return
+            }
+            let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                guard let self = self, self.virtualDisplay != nil, self.autoFillWindowsEnabled else { return }
+                self.fitAppWindowToVirtualDisplayLocked(pid: app?.processIdentifier)
+            }
+        }
     }
 
     private func onMain<T>(_ block: () -> T) -> T {
@@ -96,7 +175,7 @@ final class VirtualDisplayManager {
 
     func heartbeat(ttl: Int?) -> DisplayResponse {
         onMain {
-            if let ttl = ttl, ttl >= 15, ttl <= 600 {
+            if let ttl = ttl, ttl >= 15, ttl <= 1800 {
                 ttlSeconds = TimeInterval(ttl)
             }
             lastHeartbeat = Date()
@@ -113,7 +192,7 @@ final class VirtualDisplayManager {
                 let height = max(320, min(maxLogical, (req.height / 2) * 2))
                 let refresh = max(30.0, min(120.0, req.refreshRate ?? 60.0))
                 let mode = (req.mode == "only") ? "only" : "beside"
-                if let ttl = req.ttlSeconds, ttl >= 15, ttl <= 600 {
+                if let ttl = req.ttlSeconds, ttl >= 15, ttl <= 1800 {
                     ttlSeconds = TimeInterval(ttl)
                 }
                 lastHeartbeat = Date()
@@ -210,8 +289,14 @@ final class VirtualDisplayManager {
                 }
 
                 currentMode = mode
+                hideDockRequested = req.hideDock ?? true
+                autoFillWindowsEnabled = req.autoFillWindows ?? true
+                applyDockPreferenceLocked(hide: hideDockRequested)
                 applyDisplayArrangementLocked(mode: mode)
                 pumpMainRunLoop(0.2)
+                if autoFillWindowsEnabled && AXIsProcessTrusted() {
+                    fitAppWindowToVirtualDisplayLocked(pid: nil)
+                }
 
                 return snapshotLocked(message: "virtual display active (\(width)x\(height) \(hiDPI ? "HiDPI" : "1x") \(mode))", ok: true)
             }
@@ -257,6 +342,7 @@ final class VirtualDisplayManager {
     }
 
     private func destroyLocked() {
+        restoreDockPreferenceIfNeededLocked()
         autoreleasepool {
             restoreMainDisplayIfNeededLocked()
             virtualDisplay = nil
@@ -337,6 +423,244 @@ final class VirtualDisplayManager {
         }
     }
 
+    private func applyDockPreferenceLocked(hide: Bool) {
+        if hide {
+            if savedDockAutoHide == nil {
+                savedDockAutoHide = CoreDockBridge.isAutoHideEnabled
+            }
+            if !CoreDockBridge.isAutoHideEnabled {
+                CoreDockBridge.setAutoHideEnabled(true)
+            }
+        } else {
+            restoreDockPreferenceIfNeededLocked()
+        }
+    }
+
+    private func restoreDockPreferenceIfNeededLocked() {
+        guard let original = savedDockAutoHide else { return }
+        savedDockAutoHide = nil
+        if CoreDockBridge.isAutoHideEnabled != original {
+            CoreDockBridge.setAutoHideEnabled(original)
+        }
+    }
+
+    private func fitAppWindowToVirtualDisplayLocked(pid: pid_t?) {
+        guard AXIsProcessTrusted(), let vID = virtualDisplay?.displayID else { return }
+        let targetApp = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+            ?? NSWorkspace.shared.frontmostApplication
+        guard let app = targetApp, app.activationPolicy == .regular else { return }
+        let bounds = CGDisplayBounds(vID)
+        guard bounds.width >= 300, bounds.height >= 300 else { return }
+
+        // Keep the macOS menu bar clear (~28pt) and fill edge-to-edge below it.
+        let menuBarInset: CGFloat = 28.0
+        var targetPos = CGPoint(x: bounds.origin.x, y: bounds.origin.y + menuBarInset)
+        var targetSize = CGSize(width: bounds.width, height: max(200.0, bounds.height - menuBarInset))
+
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        var focusedVal: CFTypeRef?
+        var winEl: AXUIElement?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedVal) == .success,
+           let val = focusedVal, CFGetTypeID(val) == AXUIElementGetTypeID() {
+            winEl = (val as! AXUIElement)
+        } else {
+            var windowsVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsVal) == .success,
+               let arr = windowsVal as? [AXUIElement], let first = arr.first {
+                winEl = first
+            }
+        }
+        guard let window = winEl else { return }
+
+        // Skip native macOS full-screen spaces or sheets/popovers
+        var subroleVal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleVal) == .success,
+           let subrole = subroleVal as? String,
+           subrole != (kAXStandardWindowSubrole as String) {
+            return
+        }
+
+        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        }
+        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+        }
+        // Re-apply position after resize in case macOS clamped the window while expanding
+        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        }
+    }
+
+    func fillFrontWindow() -> DisplayResponse {
+        onMain {
+            if !AXIsProcessTrusted() {
+                return snapshotLocked(message: "Accessibility permission required for window auto-fill", ok: false)
+            }
+            fitAppWindowToVirtualDisplayLocked(pid: nil)
+            return snapshotLocked(message: "window fitted", ok: true)
+        }
+    }
+
+    func openAccessibilitySettings() -> DisplayResponse {
+        onMain {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+            return snapshotLocked(message: "opened accessibility settings", ok: true)
+        }
+    }
+
+    private func iconBase64Locked(forAppURL url: URL, bundleId: String) -> String? {
+        if let cached = iconCache[bundleId] {
+            return cached
+        }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        let targetPx = 64
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetPx,
+            pixelsHigh: targetPx,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: targetPx, height: targetPx)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        icon.draw(
+            in: NSRect(x: 0, y: 0, width: targetPx, height: targetPx),
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        let b64 = png.base64EncodedString()
+        iconCache[bundleId] = b64
+        return b64
+    }
+
+    private func pinnedDockAppURLsLocked() -> [URL] {
+        let plistPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Preferences/com.apple.dock.plist")
+        guard let dict = NSDictionary(contentsOfFile: plistPath),
+              let persistent = dict["persistent-apps"] as? [[String: Any]] else {
+            return []
+        }
+        var urls: [URL] = []
+        for entry in persistent {
+            if let tileData = entry["tile-data"] as? [String: Any],
+               let fileData = tileData["file-data"] as? [String: Any],
+               let urlStr = fileData["_CFURLString"] as? String,
+               let url = URL(string: urlStr) {
+                urls.append(url)
+            }
+        }
+        return urls
+    }
+
+    func listApps() -> AppsResponse {
+        onMain {
+            var items: [MacAppItem] = []
+            var seen: Set<String> = []
+
+            let runningApps = NSWorkspace.shared.runningApplications.filter {
+                $0.activationPolicy == .regular && $0.bundleIdentifier != nil
+            }
+            let runningByBundle = Dictionary(
+                runningApps.compactMap { app -> (String, NSRunningApplication)? in
+                    guard let bid = app.bundleIdentifier else { return nil }
+                    return (bid, app)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            // 1. Active app & other running apps first
+            let sortedRunning = runningApps.sorted { a, b in
+                if a.isActive != b.isActive { return a.isActive }
+                return (a.localizedName ?? "") < (b.localizedName ?? "")
+            }
+            for app in sortedRunning {
+                guard let bid = app.bundleIdentifier, !seen.contains(bid) else { continue }
+                seen.insert(bid)
+                let icon = app.bundleURL.flatMap { iconBase64Locked(forAppURL: $0, bundleId: bid) }
+                items.append(MacAppItem(
+                    name: app.localizedName ?? bid,
+                    bundleId: bid,
+                    running: true,
+                    active: app.isActive,
+                    iconBase64: icon
+                ))
+            }
+
+            // 2. Pinned Dock apps not currently running (up to 24 total)
+            for url in pinnedDockAppURLsLocked() {
+                if items.count >= 24 { break }
+                guard let bundle = Bundle(url: url),
+                      let bid = bundle.bundleIdentifier,
+                      !seen.contains(bid) else { continue }
+                seen.insert(bid)
+                let running = runningByBundle[bid]
+                let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                    ?? url.deletingPathExtension().lastPathComponent
+                let icon = iconBase64Locked(forAppURL: url, bundleId: bid)
+                items.append(MacAppItem(
+                    name: name,
+                    bundleId: bid,
+                    running: running != nil,
+                    active: running?.isActive ?? false,
+                    iconBase64: icon
+                ))
+            }
+
+            return AppsResponse(
+                ok: true,
+                apps: items,
+                accessibilityGranted: AXIsProcessTrusted(),
+                dockHidden: CoreDockBridge.isAutoHideEnabled,
+                autoFillWindows: autoFillWindowsEnabled
+            )
+        }
+    }
+
+    func activateApp(_ req: ActivateAppRequest) -> DisplayResponse {
+        onMain {
+            let shouldFill = req.fillScreen ?? autoFillWindowsEnabled
+            if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == req.bundleId }) {
+                running.unhide()
+                running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                if shouldFill && virtualDisplay != nil && AXIsProcessTrusted() {
+                    let pid = running.processIdentifier
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                        self?.fitAppWindowToVirtualDisplayLocked(pid: pid)
+                    }
+                }
+                return snapshotLocked(message: "activated \(req.bundleId)", ok: true)
+            }
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: req.bundleId) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] app, _ in
+                    guard let self = self, shouldFill, let pid = app?.processIdentifier else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        if self.virtualDisplay != nil && AXIsProcessTrusted() {
+                            self.fitAppWindowToVirtualDisplayLocked(pid: pid)
+                        }
+                    }
+                }
+                return snapshotLocked(message: "launching \(req.bundleId)", ok: true)
+            }
+            return snapshotLocked(message: "app not found: \(req.bundleId)", ok: false)
+        }
+    }
+
     private func snapshotLocked(message: String?, ok: Bool) -> DisplayResponse {
         let displays = listDisplaysLocked()
         let vInfo = displays.first(where: { $0.isVirtual })
@@ -352,7 +676,10 @@ final class VirtualDisplayManager {
             pixelHeight: vInfo?.pixelHeight,
             mode: virtualDisplay != nil ? currentMode : nil,
             hostname: Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
-            displays: displays
+            displays: displays,
+            accessibilityGranted: AXIsProcessTrusted(),
+            dockHidden: CoreDockBridge.isAutoHideEnabled,
+            autoFillWindows: autoFillWindowsEnabled
         )
     }
 }
@@ -530,6 +857,26 @@ final class HTTPServer {
 
         case ("DELETE", "/display"):
             result = encode(manager.destroy())
+
+        case ("GET", "/apps"):
+            let appsResp = manager.listApps()
+            let json = (try? encoder.encode(appsResp)) ?? Data("{\"ok\":false,\"apps\":[]}".utf8)
+            result = ("200 OK", json)
+
+        case ("POST", "/apps/activate"):
+            if let req = try? JSONDecoder().decode(ActivateAppRequest.self, from: bodyData) {
+                let resp = manager.activateApp(req)
+                result = encode(resp, status: resp.ok ? "200 OK" : "404 Not Found")
+            } else {
+                result = encode(manager.snapshot(message: "Invalid JSON body", ok: false), status: "400 Bad Request")
+            }
+
+        case ("POST", "/window/fill"):
+            let resp = manager.fillFrontWindow()
+            result = encode(resp, status: resp.ok ? "200 OK" : "403 Forbidden")
+
+        case ("POST", "/accessibility/open"):
+            result = encode(manager.openAccessibilitySettings())
 
         default:
             result = encode(manager.snapshot(message: "Not found", ok: false), status: "404 Not Found")
