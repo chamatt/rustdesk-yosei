@@ -2026,7 +2026,8 @@ class ImageModel with ChangeNotifier {
         prevW != null &&
         prevH != null &&
         (prevW != image.width || prevH != image.height)) {
-      parent.target?.canvasModel.updateViewStyle(refreshMousePos: false);
+      parent.target?.canvasModel
+          .updateViewStyle(refreshMousePos: false, force: true);
     }
     if (image != null) notifyListeners();
   }
@@ -2422,7 +2423,8 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
-  updateViewStyle({refreshMousePos = true, notify = true}) async {
+  updateViewStyle(
+      {refreshMousePos = true, notify = true, bool force = false}) async {
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
     if (style == null) {
       return;
@@ -2444,7 +2446,8 @@ class CanvasModel with ChangeNotifier {
     // ViewStyle fields and is not captured by the equality check. Therefore, we must
     // allow updates to proceed when style == kRemoteViewStyleCustom, even if the
     // rest of the ViewStyle fields are unchanged.
-    if (_lastViewStyle == viewStyle &&
+    if (!force &&
+        _lastViewStyle == viewStyle &&
         _devicePixelRatio == ui.window.devicePixelRatio &&
         style != kRemoteViewStyleCustom) {
       return;
@@ -2489,25 +2492,36 @@ class CanvasModel with ChangeNotifier {
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
-    if (isIOS && displayWidth > 0 && displayHeight > 0) {
-      // Fit cleanly inside the unobstructed zoomed-out frame (above persistent dock)
-      // and top-align flush right below the Dynamic Island / notch bar.
-      final dockH = getYoseiDockBandHeight();
-      final fitH = (size.height - dockH).clamp(1.0, 10000.0);
-      final xscale = size.width / displayWidth;
-      final yscale = fitH / displayHeight;
-      final fitScale = (yscale > 0 && (xscale / yscale - 1.0).abs() < 0.04)
-          ? max(xscale, yscale)
-          : min(xscale, yscale);
-      if (fitScale > 0 && _lastViewStyle.style == kRemoteViewStyleAdaptive) {
-        _scale = fitScale;
+    if (isIOS) {
+      final img = parent.target?.imageModel.image;
+      final effW = (img != null && img.width > 0) ? img.width : displayWidth;
+      final effH = (img != null && img.height > 0) ? img.height : displayHeight;
+      if (effW > 0 && effH > 0) {
+        // Fit cleanly inside the stable unobstructed zoomed-out frame (below the
+        // Dynamic Island / notch bar and above the persistent bottom safe-area dock),
+        // matching ImageModel.minScale and always using actual frame dimensions.
+        final mediaData = MediaQueryData.fromView(ui.window);
+        final fitSize =
+            YoseiSafeLayout.compute(mediaData, includeKeyboard: false)
+                .zoomedOutFitSize;
+        final xscale = fitSize.width / effW;
+        final yscale = fitSize.height / effH;
+        final fitScale = (yscale > 0 && (xscale / yscale - 1.0).abs() < 0.04)
+            ? max(xscale, yscale)
+            : min(xscale, yscale);
+        if (fitScale > 0 && _lastViewStyle.style == kRemoteViewStyleAdaptive) {
+          _scale = fitScale;
+        }
+        final dw = effW * _scale;
+        final dh = effH * _scale;
+        _x = (size.width - dw) / 2;
+        _y = dh <= size.height + 1.0 ? 0.0 : (size.height - dh) / 2;
+        if (dw > size.width + 1.5 || dh > size.height + 1.5) {
+          _moveToCenterCursor();
+        }
+        _clampOffsetForIOS();
+        return;
       }
-      _x = (size.width - displayWidth * _scale) / 2;
-      final dh = displayHeight * _scale;
-      _y = dh <= size.height + 1.0 ? 0.0 : (size.height - dh) / 2;
-      _clampOffsetForIOS();
-      _moveToCenterCursor();
-      return;
     }
     _x = (size.width - displayWidth * _scale) / 2;
     _y = (size.height - displayHeight * _scale) / 2;
@@ -2803,6 +2817,9 @@ class CanvasModel with ChangeNotifier {
   resetOffset() {
     if (isWebDesktop) {
       updateViewStyle();
+    } else if (isIOS) {
+      updateSize();
+      _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     } else {
       _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     }

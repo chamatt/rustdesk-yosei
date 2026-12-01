@@ -590,28 +590,91 @@ final class VirtualDisplayManager {
         return true
     }
 
-    private func standardWindowLocked(for pid: pid_t) -> AXUIElement? {
+    private func axBoolAttr(_ el: AXUIElement, _ attr: String) -> Bool {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+              let n = val as? NSNumber else { return false }
+        return n.boolValue
+    }
+
+    private func axStringAttr(_ el: AXUIElement, _ attr: String) -> String {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+              let str = val as? String else { return "" }
+        return str
+    }
+
+    private func pickBestWindowLocked(for pid: pid_t) -> AXUIElement? {
         let appEl = AXUIElementCreateApplication(pid)
-        var focusedVal: CFTypeRef?
-        var winEl: AXUIElement?
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedVal) == .success,
-           let val = focusedVal, CFGetTypeID(val) == AXUIElementGetTypeID() {
-            winEl = (val as! AXUIElement)
-        } else {
-            var windowsVal: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsVal) == .success,
-               let arr = windowsVal as? [AXUIElement], let first = arr.first {
-                winEl = first
+        var candidates: [AXUIElement] = []
+
+        for attr in [kAXFocusedWindowAttribute as String, kAXMainWindowAttribute as String] {
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, attr as CFString, &val) == .success,
+               let raw = val, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                candidates.append(raw as! AXUIElement)
             }
         }
-        guard let window = winEl else { return nil }
-        var subroleVal: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleVal) == .success,
-           let subrole = subroleVal as? String,
-           subrole != (kAXStandardWindowSubrole as String) {
-            return nil
+        var windowsVal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsVal) == .success,
+           let arr = windowsVal as? [AXUIElement] {
+            candidates.append(contentsOf: arr)
         }
-        return window
+        if candidates.isEmpty { return nil }
+
+        // Deduplicate preserving order
+        var unique: [AXUIElement] = []
+        for c in candidates {
+            if !unique.contains(where: { CFEqual($0, c) }) {
+                unique.append(c)
+            }
+        }
+
+        // Score windows: strongly prefer standard unminimized windows with real dimensions;
+        // still allow minimized or fullscreen standard windows so we can restore them.
+        var best: AXUIElement?
+        var bestScore: Double = -1e9
+        for w in unique {
+            let subrole = axStringAttr(w, kAXSubroleAttribute as String)
+            let isStandard = (subrole == (kAXStandardWindowSubrole as String)) || subrole.isEmpty
+            // Skip transient sheets, popovers, dialogs, tooltips
+            if !isStandard && subrole != "AXDialog" {
+                continue
+            }
+            let minimized = axBoolAttr(w, kAXMinimizedAttribute as String)
+            let sz = readAXWindowSize(w) ?? .zero
+            let area = Double(sz.width * sz.height)
+            if !minimized && sz.width < 120 && sz.height < 120 {
+                continue
+            }
+            var score = area
+            if isStandard { score += 10_000_000 }
+            if !minimized { score += 1_000_000 }
+            if score > bestScore {
+                bestScore = score
+                best = w
+            }
+        }
+        return best
+    }
+
+    private func prepareAndRaiseWindowLocked(_ window: AXUIElement, app: NSRunningApplication) -> Bool {
+        var needsDelay = false
+        if axBoolAttr(window, kAXMinimizedAttribute as String) {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            fputs("[yoseidesk-helper] unminimized window for \(app.bundleIdentifier ?? "?")\n", stderr)
+            needsDelay = true
+        }
+        if axBoolAttr(window, "AXFullScreen") {
+            AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse)
+            fputs("[yoseidesk-helper] exited native fullscreen for \(app.bundleIdentifier ?? "?")\n", stderr)
+            needsDelay = true
+        }
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        app.unhide()
+        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        return needsDelay
     }
 
     private func fitAppWindowToVirtualDisplayLocked(pid: pid_t?) {
@@ -623,10 +686,12 @@ final class VirtualDisplayManager {
         guard let app = targetApp, app.activationPolicy == .regular else { return }
         let bounds = CGDisplayBounds(vID)
         guard bounds.width >= 300, bounds.height >= 300 else { return }
-        guard let window = standardWindowLocked(for: app.processIdentifier) else { return }
+        guard let window = pickBestWindowLocked(for: app.processIdentifier) else { return }
 
         pendingWindowFitWorkItem?.cancel()
         pendingWindowFitWorkItem = nil
+
+        let needsTransitionDelay = prepareAndRaiseWindowLocked(window, app: app)
 
         let menuBarInset: CGFloat = 28.0
         let bW = baseWidth > 0 ? baseWidth : Int(bounds.width)
@@ -635,21 +700,24 @@ final class VirtualDisplayManager {
         let basePos = CGPoint(x: bounds.origin.x, y: bounds.origin.y + menuBarInset)
         let baseSize = CGSize(width: CGFloat(bW), height: baseTargetH)
 
-        // Attempt to fit the window to the user's baseline iPhone-scaled display size first.
-        setAXWindowFrame(window, pos: basePos, size: baseSize)
+        if !needsTransitionDelay {
+            // Attempt to fit the window to the user's baseline iPhone-scaled display size first.
+            setAXWindowFrame(window, pos: basePos, size: baseSize)
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
 
-        let isCurrentlyExpanded = (currentWidth != bW || currentHeight != bH || currentHiDPI != baseHiDPI)
-        if !isCurrentlyExpanded,
-           let actual = readAXWindowSize(window),
-           actual.width <= CGFloat(bW) + 14.0,
-           actual.height <= baseTargetH + 14.0 {
-            // Fits cleanly inside baseline display — zero mode switch needed.
-            return
+            let isCurrentlyExpanded = (currentWidth != bW || currentHeight != bH || currentHiDPI != baseHiDPI)
+            if !isCurrentlyExpanded,
+               let actual = readAXWindowSize(window),
+               actual.width <= CGFloat(bW) + 14.0,
+               actual.height <= baseTargetH + 14.0 {
+                // Fits cleanly inside baseline display — zero mode switch needed.
+                return
+            }
         }
 
-        // Either the app refused to shrink to baseline width/height, or we are expanded and
-        // may be able to restore baseline now. Wait briefly for async (Electron) layout, then adapt.
+        // Wait briefly for async layout / unminimize / fullscreen exit, then adapt & raise.
         let targetPid = app.processIdentifier
+        let settleDelay: TimeInterval = needsTransitionDelay ? 0.55 : 0.12
         let work = DispatchWorkItem { [weak self] in
             guard let self = self,
                   !self.isAdjustingForWindow,
@@ -661,7 +729,8 @@ final class VirtualDisplayManager {
                 return
             }
             guard let vIDNow = self.virtualDisplay?.displayID,
-                  let winNow = self.standardWindowLocked(for: targetPid) else { return }
+                  let appNow = NSRunningApplication(processIdentifier: targetPid),
+                  let winNow = self.pickBestWindowLocked(for: targetPid) else { return }
             let boundsNow = CGDisplayBounds(vIDNow)
             let bWNow = self.baseWidth > 0 ? self.baseWidth : Int(boundsNow.width)
             let bHNow = self.baseHeight > 0 ? self.baseHeight : Int(boundsNow.height)
@@ -673,6 +742,9 @@ final class VirtualDisplayManager {
                 pos: CGPoint(x: boundsNow.origin.x, y: boundsNow.origin.y + menuBarInset),
                 size: CGSize(width: CGFloat(bWNow), height: baseTargetHNow)
             )
+            AXUIElementSetAttributeValue(winNow, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(winNow, kAXRaiseAction as CFString)
+            appNow.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
             guard let actual = self.readAXWindowSize(winNow) else { return }
 
             let overflowsBase = actual.width > CGFloat(bWNow) + 16.0
@@ -710,6 +782,7 @@ final class VirtualDisplayManager {
                     pos: CGPoint(x: fittedBounds.origin.x, y: fittedBounds.origin.y + menuBarInset),
                     size: CGSize(width: fittedBounds.width, height: max(200.0, fittedBounds.height - menuBarInset))
                 )
+                AXUIElementPerformAction(winNow, kAXRaiseAction as CFString)
             } else if self.currentWidth != bWNow || self.currentHeight != bHNow || self.currentHiDPI != self.baseHiDPI {
                 // App collapses cleanly into baseline — restore crisp baseline display scale.
                 self.isAdjustingForWindow = true
@@ -721,10 +794,11 @@ final class VirtualDisplayManager {
                     pos: CGPoint(x: restoredBounds.origin.x, y: restoredBounds.origin.y + menuBarInset),
                     size: CGSize(width: restoredBounds.width, height: max(200.0, restoredBounds.height - menuBarInset))
                 )
+                AXUIElementPerformAction(winNow, kAXRaiseAction as CFString)
             }
         }
         pendingWindowFitWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
     }
 
     func fillFrontWindow() -> DisplayResponse {
@@ -951,27 +1025,22 @@ final class VirtualDisplayManager {
                 uniquingKeysWith: { first, _ in first }
             )
 
-            // 1. Active app & other running apps first
-            let sortedRunning = runningApps.sorted { a, b in
-                if a.isActive != b.isActive { return a.isActive }
-                return (a.localizedName ?? "") < (b.localizedName ?? "")
-            }
-            for app in sortedRunning {
-                guard let bid = app.bundleIdentifier, !seen.contains(bid) else { continue }
-                seen.insert(bid)
-                let icon = app.bundleURL.flatMap { iconBase64Locked(forAppURL: $0, bundleId: bid) }
+            // 1. Finder always first (matches native macOS Dock; order never jumps on click)
+            if let finder = runningByBundle["com.apple.finder"],
+               let url = finder.bundleURL {
+                seen.insert("com.apple.finder")
                 items.append(MacAppItem(
-                    name: app.localizedName ?? bid,
-                    bundleId: bid,
+                    name: finder.localizedName ?? "Finder",
+                    bundleId: "com.apple.finder",
                     running: true,
-                    active: app.isActive,
-                    iconBase64: icon
+                    active: finder.isActive,
+                    iconBase64: iconBase64Locked(forAppURL: url, bundleId: "com.apple.finder")
                 ))
             }
 
-            // 2. Pinned Dock apps not currently running (up to 24 total)
+            // 2. Pinned macOS Dock apps in their exact user-configured order
             for url in pinnedDockAppURLsLocked() {
-                if items.count >= 24 { break }
+                if items.count >= 28 { break }
                 guard let bundle = Bundle(url: url),
                       let bid = bundle.bundleIdentifier,
                       !seen.contains(bid) else { continue }
@@ -990,6 +1059,33 @@ final class VirtualDisplayManager {
                 ))
             }
 
+            // 3. Extra running apps not pinned in Dock, sorted stably alphabetically (never by active state)
+            let extraRunning = runningApps
+                .filter { app in
+                    guard let bid = app.bundleIdentifier else { return false }
+                    return !seen.contains(bid)
+                }
+                .sorted { a, b in
+                    let na = (a.localizedName ?? a.bundleIdentifier ?? "").lowercased()
+                    let nb = (b.localizedName ?? b.bundleIdentifier ?? "").lowercased()
+                    if na != nb { return na < nb }
+                    return (a.bundleIdentifier ?? "") < (b.bundleIdentifier ?? "")
+                }
+
+            for app in extraRunning {
+                if items.count >= 32 { break }
+                guard let bid = app.bundleIdentifier, !seen.contains(bid) else { continue }
+                seen.insert(bid)
+                let icon = app.bundleURL.flatMap { iconBase64Locked(forAppURL: $0, bundleId: bid) }
+                items.append(MacAppItem(
+                    name: app.localizedName ?? bid,
+                    bundleId: bid,
+                    running: true,
+                    active: app.isActive,
+                    iconBase64: icon
+                ))
+            }
+
             return AppsResponse(
                 ok: true,
                 apps: items,
@@ -1003,24 +1099,62 @@ final class VirtualDisplayManager {
     func activateApp(_ req: ActivateAppRequest) -> DisplayResponse {
         onMain {
             let shouldFill = req.fillScreen ?? autoFillWindowsEnabled
-            if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == req.bundleId }) {
+            let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == req.bundleId })
+            let appURL = running?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: req.bundleId)
+
+            func scheduleFit(pid: pid_t, delays: [TimeInterval]) {
+                guard shouldFill && virtualDisplay != nil && AXIsProcessTrusted() else { return }
+                for d in delays {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
+                        guard let self = self, self.virtualDisplay != nil else { return }
+                        if let front = NSWorkspace.shared.frontmostApplication,
+                           front.processIdentifier != pid {
+                            return
+                        }
+                        self.fitAppWindowToVirtualDisplayLocked(pid: pid)
+                    }
+                }
+            }
+
+            if let running = running {
+                let pid = running.processIdentifier
                 running.unhide()
                 running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-                if shouldFill && virtualDisplay != nil && AXIsProcessTrusted() {
-                    let pid = running.processIdentifier
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                        self?.fitAppWindowToVirtualDisplayLocked(pid: pid)
+
+                let hasWindow = AXIsProcessTrusted() && pickBestWindowLocked(for: pid) != nil
+                if !hasWindow, let url = appURL {
+                    // Send macOS reopen (rapp) just like clicking the real Dock icon so apps
+                    // with all windows closed (Chrome, ChatGPT, Finder, Safari) open a window.
+                    fputs("[yoseidesk-helper] reopening \(req.bundleId) (no visible window)\n", stderr)
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, _ in
+                        let targetPid = app?.processIdentifier ?? pid
+                        DispatchQueue.main.async {
+                            if let self = self, shouldFill && self.virtualDisplay != nil && AXIsProcessTrusted() {
+                                for d in [0.22, 0.65] {
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
+                                        self?.fitAppWindowToVirtualDisplayLocked(pid: targetPid)
+                                    }
+                                }
+                            }
+                        }
                     }
+                } else {
+                    scheduleFit(pid: pid, delays: [0.06, 0.30])
                 }
                 return snapshotLocked(message: "activated \(req.bundleId)", ok: true)
             }
-            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: req.bundleId) {
+
+            if let appURL = appURL {
+                fputs("[yoseidesk-helper] launching \(req.bundleId)\n", stderr)
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
                 NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] app, _ in
                     guard let self = self, shouldFill, let pid = app?.processIdentifier else { return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                        if self.virtualDisplay != nil && AXIsProcessTrusted() {
+                    for d in [0.45, 1.1] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
+                            guard let self = self, self.virtualDisplay != nil && AXIsProcessTrusted() else { return }
                             self.fitAppWindowToVirtualDisplayLocked(pid: pid)
                         }
                     }
