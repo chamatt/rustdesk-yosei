@@ -959,7 +959,7 @@ Future<void> showYoseiActionsSheet({
                   border: Border.all(color: YoseiColors.border),
                 ),
                 child: const Text(
-                  'Gestures: 2-finger drag = Scroll · Pinch = Zoom · 3-finger L/R = Spaces · 4-finger up/down = Mission Control / Exposé · 4-finger tap = Controls',
+                  'Gestures: Pinch = Zoom · 3-finger up/down = Scroll · 3-finger L/R = Spaces · 4-finger up/down = Mission Control / Exposé · 4-finger tap = Controls',
                   style: TextStyle(
                     color: YoseiColors.textSecondary,
                     fontSize: 11.5,
