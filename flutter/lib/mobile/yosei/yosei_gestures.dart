@@ -133,16 +133,6 @@ class _YoseiMultiTouchLayerState extends State<YoseiMultiTouchLayer> {
           sendMacShortcut(widget.sessionId, 'VK_LEFT', ctrl: true);
           _showHud('Previous Space', Icons.arrow_back_rounded);
         }
-      } else if (avg.dy.abs() > threshold && avg.dy.abs() > avg.dx.abs() * 1.35) {
-        _triggered = true;
-        HapticFeedback.mediumImpact();
-        if (avg.dy < 0) {
-          sendMacShortcut(widget.sessionId, 'VK_UP', ctrl: true);
-          _showHud('Mission Control', Icons.grid_view_rounded);
-        } else {
-          sendMacShortcut(widget.sessionId, 'VK_DOWN', ctrl: true);
-          _showHud('App Exposé', Icons.layers_rounded);
-        }
       }
     } else if (_downPos.length >= 4) {
       if (avg.dx.abs() > threshold && avg.dx.abs() > avg.dy.abs() * 1.35) {
@@ -154,6 +144,16 @@ class _YoseiMultiTouchLayerState extends State<YoseiMultiTouchLayer> {
         } else {
           sendMacShortcut(widget.sessionId, 'VK_TAB', command: true, shift: true);
           _showHud('Previous App', Icons.swap_horiz_rounded);
+        }
+      } else if (avg.dy.abs() > threshold && avg.dy.abs() > avg.dx.abs() * 1.35) {
+        _triggered = true;
+        HapticFeedback.mediumImpact();
+        if (avg.dy < 0) {
+          sendMacShortcut(widget.sessionId, 'VK_UP', ctrl: true);
+          _showHud('Mission Control', Icons.grid_view_rounded);
+        } else {
+          sendMacShortcut(widget.sessionId, 'VK_DOWN', ctrl: true);
+          _showHud('App Exposé', Icons.layers_rounded);
         }
       }
     }

@@ -58,8 +58,8 @@ class YoseiSessionPill extends StatelessWidget {
 
     return Positioned(
       top: topOffset,
-      left: 0,
-      right: 0,
+      left: padding.left + 8,
+      right: padding.right + 8,
       child: Center(
         child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 220),
@@ -959,7 +959,7 @@ Future<void> showYoseiActionsSheet({
                   border: Border.all(color: YoseiColors.border),
                 ),
                 child: const Text(
-                  'Gestures: 3-finger swipe L/R = Spaces · 3-finger up/down = Mission Control / Exposé · 4-finger tap = Hide/Show controls',
+                  'Gestures: 2-finger drag = Scroll · Pinch = Zoom · 3-finger L/R = Spaces · 4-finger up/down = Mission Control / Exposé · 4-finger tap = Controls',
                   style: TextStyle(
                     color: YoseiColors.textSecondary,
                     fontSize: 11.5,
@@ -1308,12 +1308,17 @@ class YoseiVirtualDock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bottomPad = MediaQuery.of(context).padding.bottom;
+    final mqPad = MediaQuery.of(context).padding;
     return Focus(
       canRequestFocus: false,
       descendantsAreFocusable: false,
       child: Padding(
-        padding: EdgeInsets.fromLTRB(12, 0, 12, bottomPad > 8 ? bottomPad : 12),
+        padding: EdgeInsets.fromLTRB(
+          mqPad.left > 12 ? mqPad.left : 12,
+          0,
+          mqPad.right > 12 ? mqPad.right : 12,
+          mqPad.bottom > 8 ? mqPad.bottom : 12,
+        ),
         child: YoseiGlass(
           borderRadius: 24,
           color: const Color(0xE611141C),

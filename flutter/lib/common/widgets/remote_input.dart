@@ -91,7 +91,10 @@ class _RawTouchGestureDetectorRegionState
   // Timestamp of the last long press event.
   int _cacheLongPressPositionTs = 0;
   double _mouseScrollIntegral = 0; // mouse scroll speed controller
+  double _mouseScrollIntegralX = 0;
   double _scale = 1;
+  // iOS smart 2-finger mode: 0 = undecided, 1 = trackpad scroll, 2 = pinch zoom/pan
+  int _iosTwoFingerMode = 0;
 
   // Workaround tap down event when two fingers are used to scale(mobile)
   TapDownDetails? _lastTapDownDetails;
@@ -449,6 +452,10 @@ class _RawTouchGestureDetectorRegionState
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
     _lastTapDownDetails = null;
+    _iosTwoFingerMode = 0;
+    _mouseScrollIntegral = 0;
+    _mouseScrollIntegralX = 0;
+    _scale = 1;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -486,8 +493,58 @@ class _RawTouchGestureDetectorRegionState
                 PointerEventToRust(kPointerEventKindTouch, 'scale', scale)
                     .toJson()));
       }
+    } else if (isIOS && !widget.isCamera && !ffi.ffiModel.isPeerAndroid) {
+      // Yosei iOS smart 2-finger gesture:
+      // - Pinch spread/contract (or already zoomed in) -> zoom & pan (clamped to full-screen fill)
+      // - Parallel 2-finger drag at 1x fit -> native Mac trackpad scroll (vertical + horizontal)
+      final minScale = ffi.imageModel.minScale;
+      final isZoomedIn = ffi.canvasModel.scale > minScale * 1.03;
+      final scaleDrift = (d.scale - 1.0).abs();
+
+      if (_iosTwoFingerMode == 0) {
+        if (scaleDrift > 0.08 || (isZoomedIn && d.focalPointDelta.distance > 2.0)) {
+          _iosTwoFingerMode = 2;
+        } else if (d.focalPointDelta.distance > 3.0) {
+          _iosTwoFingerMode = 1;
+          if (handleTouch && ffi.cursorModel.isInRemoteRect(d.localFocalPoint)) {
+            await ffi.cursorModel
+                .move(d.localFocalPoint.dx, d.localFocalPoint.dy);
+          }
+        }
+      } else if (_iosTwoFingerMode == 1 && scaleDrift > 0.14) {
+        // Allow seamlessly transitioning into pinch-zoom if fingers spread wide.
+        _iosTwoFingerMode = 2;
+      }
+
+      if (_iosTwoFingerMode == 2) {
+        ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
+        _scale = d.scale;
+        ffi.canvasModel.panX(d.focalPointDelta.dx);
+        ffi.canvasModel.panY(d.focalPointDelta.dy);
+      } else if (_iosTwoFingerMode == 1) {
+        _scale = d.scale;
+        _mouseScrollIntegral += d.focalPointDelta.dy / 6.0;
+        _mouseScrollIntegralX += d.focalPointDelta.dx / 8.0;
+        int sy = 0;
+        int sx = 0;
+        if (_mouseScrollIntegral.abs() >= 1.0) {
+          sy = _mouseScrollIntegral.truncate().clamp(-4, 4);
+          _mouseScrollIntegral -= sy;
+        }
+        if (_mouseScrollIntegralX.abs() >= 1.0) {
+          sx = _mouseScrollIntegralX.truncate().clamp(-4, 4);
+          _mouseScrollIntegralX -= sx;
+        }
+        if (sx != 0 || sy != 0) {
+          if (sy.abs() >= sx.abs()) {
+            await inputModel.scrollXY(0, sy);
+          } else {
+            await inputModel.scrollXY(sx, 0);
+          }
+        }
+      }
     } else {
-      // mobile
+      // mobile (Android)
       ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
       _scale = d.scale;
       ffi.canvasModel.panX(d.focalPointDelta.dx);
@@ -496,6 +553,9 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    _iosTwoFingerMode = 0;
+    _mouseScrollIntegral = 0;
+    _mouseScrollIntegralX = 0;
     if (isNotTouchBasedDevice()) {
       return;
     }

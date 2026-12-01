@@ -109,7 +109,7 @@ final class VirtualDisplayManager {
     private var lastHeartbeat: Date = .distantPast
     private var ttlSeconds: TimeInterval = 300
     private var watchdogTimer: DispatchSourceTimer?
-    private var serialCounter: UInt32 = (UInt32(Date().timeIntervalSince1970) & 0xFFFF) | 0x100
+    private let fixedSerialNumber: UInt32 = 0x59440001
 
     init() {
         startWatchdog()
@@ -188,8 +188,28 @@ final class VirtualDisplayManager {
             return autoreleasepool {
                 let hiDPI = req.hiDPI ?? true
                 let maxLogical = hiDPI ? 1920 : 3840
-                let width = max(320, min(maxLogical, (req.width / 2) * 2))
-                let height = max(320, min(maxLogical, (req.height / 2) * 2))
+                var reqW = Double(max(320, req.width))
+                var reqH = Double(max(320, req.height))
+                if hiDPI {
+                    // macOS WindowServer requires min(logicalWidth, logicalHeight) >= 600
+                    // for isUsableForDesktopGUI() HiDPI @2x modes; smaller returns
+                    // kCGErrorIllegalArgument (1001) and falls back to blurry 1x.
+                    let minSide = min(reqW, reqH)
+                    if minSide < 600.0 {
+                        let k = 600.0 / minSide
+                        reqW *= k
+                        reqH *= k
+                    }
+                    let maxSide = max(reqW, reqH)
+                    if maxSide > Double(maxLogical) {
+                        let k = Double(maxLogical) / maxSide
+                        reqW *= k
+                        reqH *= k
+                    }
+                }
+                let minBound = hiDPI ? 600 : 320
+                let width = max(minBound, min(maxLogical, (Int(reqW.rounded()) / 2) * 2))
+                let height = max(minBound, min(maxLogical, (Int(reqH.rounded()) / 2) * 2))
                 let refresh = max(30.0, min(120.0, req.refreshRate ?? 60.0))
                 let mode = (req.mode == "only") ? "only" : "beside"
                 if let ttl = req.ttlSeconds, ttl >= 15, ttl <= 1800 {
@@ -217,10 +237,20 @@ final class VirtualDisplayManager {
                 }
                 settings.modes = modes
 
+                let currentActualMode = virtualDisplay.flatMap { CGDisplayCopyDisplayMode($0.displayID) }
+                let desiredPixelW = hiDPI ? width * 2 : width
+                let desiredPixelH = hiDPI ? height * 2 : height
+                let actualMatches = currentActualMode != nil
+                    && currentActualMode!.width == width
+                    && currentActualMode!.height == height
+                    && currentActualMode!.pixelWidth == desiredPixelW
+                    && currentActualMode!.pixelHeight == desiredPixelH
+
                 let needsModeUpdate = virtualDisplay == nil
                     || currentWidth != width
                     || currentHeight != height
                     || currentHiDPI != hiDPI
+                    || !actualMatches
 
                 if needsModeUpdate {
                     if savedMainDisplayID == nil {
@@ -254,8 +284,7 @@ final class VirtualDisplayManager {
                             width: Double(width) * mmPerPt,
                             height: Double(height) * mmPerPt
                         )
-                        serialCounter &+= 1
-                        descriptor.serialNum = serialCounter
+                        descriptor.serialNum = fixedSerialNumber
                         descriptor.productID = 0x1701
                         descriptor.vendorID = 0x5944
                         descriptor.redPrimary = CGPoint(x: 0.680, y: 0.320)
@@ -294,6 +323,11 @@ final class VirtualDisplayManager {
                 applyDockPreferenceLocked(hide: hideDockRequested)
                 applyDisplayArrangementLocked(mode: mode)
                 pumpMainRunLoop(0.2)
+                if let vID = virtualDisplay?.displayID {
+                    // Re-assert HiDPI mode after display arrangement in case WindowServer reset it
+                    selectBestModeLocked(displayID: vID, targetWidth: width, targetHeight: height, hiDPI: hiDPI)
+                    pumpMainRunLoop(0.1)
+                }
                 if autoFillWindowsEnabled && AXIsProcessTrusted() {
                     fitAppWindowToVirtualDisplayLocked(pid: nil)
                 }
@@ -316,21 +350,43 @@ final class VirtualDisplayManager {
 
     private func selectBestModeLocked(displayID: CGDirectDisplayID, targetWidth: Int, targetHeight: Int, hiDPI: Bool) {
         let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] else {
-            return
-        }
         let desiredPixelW = hiDPI ? targetWidth * 2 : targetWidth
         let desiredPixelH = hiDPI ? targetHeight * 2 : targetHeight
 
-        let exactHiDPI = modes.first {
-            $0.width == targetWidth && $0.height == targetHeight &&
-            $0.pixelWidth == desiredPixelW && $0.pixelHeight == desiredPixelH
+        // WindowServer often takes 150-600ms after apply(settings) to synthesize the
+        // HiDPI @2x CGDisplayMode. Poll until the exact HiDPI mode is published and active.
+        let deadline = Date().addingTimeInterval(1.6)
+        var lastLogicalFallback: CGDisplayMode? = nil
+        while Date() < deadline {
+            if let cur = CGDisplayCopyDisplayMode(displayID),
+               cur.width == targetWidth && cur.height == targetHeight &&
+               cur.pixelWidth == desiredPixelW && cur.pixelHeight == desiredPixelH {
+                return
+            }
+            if let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] {
+                if let exactHiDPI = modes.first(where: {
+                    $0.width == targetWidth && $0.height == targetHeight &&
+                    $0.pixelWidth == desiredPixelW && $0.pixelHeight == desiredPixelH
+                }) {
+                    CGDisplaySetDisplayMode(displayID, exactHiDPI, nil)
+                    pumpMainRunLoop(0.08)
+                    if let cur = CGDisplayCopyDisplayMode(displayID),
+                       cur.width == targetWidth && cur.height == targetHeight &&
+                       cur.pixelWidth == desiredPixelW && cur.pixelHeight == desiredPixelH {
+                        fputs("[yoseidesk-helper] selected HiDPI mode \(cur.width)x\(cur.height) (px \(cur.pixelWidth)x\(cur.pixelHeight))\n", stderr)
+                        return
+                    }
+                }
+                if lastLogicalFallback == nil {
+                    lastLogicalFallback = modes.first {
+                        $0.width == targetWidth && $0.height == targetHeight
+                    }
+                }
+            }
+            pumpMainRunLoop(0.06)
         }
-        let exactLogical = modes.first {
-            $0.width == targetWidth && $0.height == targetHeight
-        }
-        if let chosen = exactHiDPI ?? exactLogical {
-            CGDisplaySetDisplayMode(displayID, chosen, nil)
+        if let fallback = lastLogicalFallback {
+            CGDisplaySetDisplayMode(displayID, fallback, nil)
         }
     }
 

@@ -629,16 +629,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   /// resizes the Mac display).
   Size _computeYoseiViewportSize() {
     final mq = MediaQuery.of(context);
-    final isPortrait = mq.size.height > mq.size.width;
-    final w = mq.size.width - mq.padding.left - mq.padding.right;
-    double h = mq.size.height;
     if (_yoseiEdgeToEdge) {
-      if (isPortrait) {
-        h -= mq.padding.top;
-      }
-    } else {
-      h -= mq.padding.top + mq.padding.bottom;
+      // Fill the entire physical iPhone screen edge-to-edge; interactive
+      // controls stay inside safe areas.
+      return mq.size;
     }
+    final w = mq.size.width - mq.padding.left - mq.padding.right;
+    final h = mq.size.height - mq.padding.top - mq.padding.bottom;
     return Size(w < 0 ? 0 : w, h < 0 ? 0 : h);
   }
 
@@ -766,13 +763,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 ),
               ),
       );
-      return _yoseiEdgeToEdge
-          ? SafeArea(
-              top: orientation == Orientation.portrait,
-              bottom: false,
-              child: mobileBody,
-            )
-          : SafeArea(child: mobileBody);
+      return _yoseiEdgeToEdge ? mobileBody : SafeArea(child: mobileBody);
     });
   }
 

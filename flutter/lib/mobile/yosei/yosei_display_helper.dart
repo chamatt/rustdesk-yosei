@@ -14,9 +14,9 @@ enum YoseiDisplayMode {
 }
 
 enum YoseiDensity {
-  large, // ~1.15x logical scale (bigger text & menu bar)
-  balanced, // ~1.30x logical scale (comfortable iPhone reading size)
-  compact, // ~1.65x logical scale (wide workspace, full notifications fit)
+  large, // ~1.48x logical scale (clamped to 600pt macOS Retina @2x floor; crispest & largest)
+  balanced, // ~1.65x logical scale (Retina @2x comfortable workspace)
+  compact, // ~1.95x logical scale (Retina @2x spacious desktop workspace)
 }
 
 extension YoseiDensityExt on YoseiDensity {
@@ -45,22 +45,22 @@ extension YoseiDensityExt on YoseiDensity {
   double get scaleFactor {
     switch (this) {
       case YoseiDensity.large:
-        return 1.15;
+        return 1.48;
       case YoseiDensity.balanced:
-        return 1.30;
-      case YoseiDensity.compact:
         return 1.65;
+      case YoseiDensity.compact:
+        return 1.95;
     }
   }
 
   static YoseiDensity fromKey(String? raw) {
     switch (raw) {
-      case 'large':
-        return YoseiDensity.large;
+      case 'balanced':
+        return YoseiDensity.balanced;
       case 'compact':
         return YoseiDensity.compact;
       default:
-        return YoseiDensity.balanced;
+        return YoseiDensity.large;
     }
   }
 }
@@ -356,7 +356,9 @@ class YoseiDisplayClient {
     // Match yoseidesk-helper's HiDPI logical ceiling (1920 -> 3840px @2x)
     // proportionally so the exact iPhone aspect ratio is always preserved.
     const maxLogical = 1920.0;
-    const minLogical = 480.0;
+    // macOS WindowServer enforces min(logicalWidth, logicalHeight) >= 600 for
+    // usable HiDPI @2x desktop modes; stay at/above 600 so Retina @2x always engages.
+    const minLogical = 600.0;
     final maxDim = rawW > rawH ? rawW : rawH;
     if (maxDim > maxLogical && maxDim > 0) {
       final k = maxLogical / maxDim;
@@ -369,8 +371,8 @@ class YoseiDisplayClient {
       rawW *= k;
       rawH *= k;
     }
-    final int w = ((rawW / 2).round() * 2).clamp(320, 1920);
-    final int h = ((rawH / 2).round() * 2).clamp(320, 1920);
+    final int w = ((rawW / 2).round() * 2).clamp(600, 1920);
+    final int h = ((rawH / 2).round() * 2).clamp(600, 1920);
     return Size(w.toDouble(), h.toDouble());
   }
 

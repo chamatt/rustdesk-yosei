@@ -2043,6 +2043,15 @@ class ImageModel with ChangeNotifier {
     final size = parent.target!.canvasModel.getSize();
     final xscale = size.width / _image!.width;
     final yscale = size.height / _image!.height;
+    if (isIOS) {
+      // Never allow zooming out smaller than filling the iPhone screen.
+      // When the virtual display aspect ratio matches the iPhone screen, use
+      // max(xscale, yscale) so there is zero sub-pixel black letterboxing.
+      if (yscale > 0 && (xscale / yscale - 1.0).abs() < 0.04) {
+        return max(xscale, yscale);
+      }
+      return min(xscale, yscale);
+    }
     return min(xscale, yscale) / 1.5;
   }
 
@@ -2351,31 +2360,21 @@ class CanvasModel with ChangeNotifier {
     double w = size.width - leftToEdge - rightToEdge;
     double h = size.height - topToEdge - bottomToEdge;
     if (isMobile) {
-      // Account for horizontal safe area insets on both orientations.
-      w = w - mediaData.padding.left - mediaData.padding.right;
+      final yoseiEdgeToEdge =
+          isIOS && bind.mainGetLocalOption(key: 'yosei-edge-to-edge') != 'N';
       // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
       // bottom overlay (e.g. key-help tools) so the canvas is not covered.
       h = h -
           mediaData.viewInsets.bottom -
           (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
               0);
-      // Orientation-specific handling:
-      //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
-      //  - Landscape: does not subtract mediaData.padding.top/bottom (home indicator auto-hides)
-      final isPortrait = size.height > size.width;
-      if (isPortrait) {
-        // In portrait mode, subtract the top safe-area padding (e.g. status bar / notch)
-        // so the remote image is not truncated, while keeping the bottom inset to avoid
-        // introducing unnecessary blank space around the canvas.
-        //
-        // iOS -> Android, portrait, adjust mode:
-        // h = h (no padding subtracted): top and bottom are truncated
-        //   https://github.com/user-attachments/assets/30ed4559-c27e-432b-847f-8fec23c9f998
-        // h = h - top - bottom: extra blank spaces appear
-        //   https://github.com/user-attachments/assets/12a98817-3b4e-43aa-be0f-4b03cf364b7e
-        // h = h - top (current): works fine
-        //   https://github.com/user-attachments/assets/95f047f2-7f47-4a36-8113-5023989a0c81
-        h = h - mediaData.padding.top;
+      if (!yoseiEdgeToEdge) {
+        // Account for horizontal safe area insets on both orientations.
+        w = w - mediaData.padding.left - mediaData.padding.right;
+        final isPortrait = size.height > size.width;
+        if (isPortrait) {
+          h = h - mediaData.padding.top;
+        }
       }
     }
     return Size(w < 0 ? 0 : w, h < 0 ? 0 : h);
@@ -2716,8 +2715,30 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  void _clampOffsetForIOS() {
+    if (!isIOS) return;
+    final img = parent.target?.imageModel.image;
+    final dw = (img?.width ?? getDisplayWidth()) * _scale;
+    final dh = (img?.height ?? getDisplayHeight()) * _scale;
+    if (_size.width > 0 && dw > 0) {
+      if (dw <= _size.width + 0.5) {
+        _x = (_size.width - dw) / 2;
+      } else {
+        _x = _x.clamp(_size.width - dw, 0.0);
+      }
+    }
+    if (_size.height > 0 && dh > 0) {
+      if (dh <= _size.height + 0.5) {
+        _y = (_size.height - dh) / 2;
+      } else {
+        _y = _y.clamp(_size.height - dh, 0.0);
+      }
+    }
+  }
+
   panX(double dx) {
     _x += dx;
+    _clampOffsetForIOS();
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
@@ -2735,6 +2756,7 @@ class CanvasModel with ChangeNotifier {
 
   panY(double dy) {
     _y += dy;
+    _clampOffsetForIOS();
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
@@ -2757,6 +2779,7 @@ class CanvasModel with ChangeNotifier {
     // (focalPoint.dy - _y_1 - adjust) / s1 + displayOriginY = (focalPoint.dy - _y_2 - adjust) / s2 + displayOriginY
     // _y_2 = focalPoint.dy - adjust - (focalPoint.dy - _y_1 - adjust) / s1 * s2
     _y = focalPoint.dy - adjust - (focalPoint.dy - _y - adjust) / s * _scale;
+    _clampOffsetForIOS();
     if (isMobile) {
       isMobileCanvasChanged = true;
     }
