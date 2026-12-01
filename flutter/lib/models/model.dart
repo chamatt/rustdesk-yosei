@@ -2721,14 +2721,14 @@ class CanvasModel with ChangeNotifier {
     final dw = (img?.width ?? getDisplayWidth()) * _scale;
     final dh = (img?.height ?? getDisplayHeight()) * _scale;
     if (_size.width > 0 && dw > 0) {
-      if (dw <= _size.width + 0.5) {
+      if (dw <= _size.width + 1.0) {
         _x = (_size.width - dw) / 2;
       } else {
         _x = _x.clamp(_size.width - dw, 0.0);
       }
     }
     if (_size.height > 0 && dh > 0) {
-      if (dh <= _size.height + 0.5) {
+      if (dh <= _size.height + 1.0) {
         _y = (_size.height - dh) / 2;
       } else {
         _y = _y.clamp(_size.height - dh, 0.0);
@@ -3406,46 +3406,63 @@ class CursorModel with ChangeNotifier {
     var cy = r.center.dy;
     var tryMoveCanvasX = false;
     final displayRect = parent.target?.ffiModel.rect;
+    final displayW = displayRect?.width ?? 1280.0;
+    final displayH = displayRect?.height ?? 720.0;
+    final canvasSize = parent.target?.canvasModel.size ?? Size.zero;
+    // Only allow canvas panning when the zoomed image genuinely overflows the
+    // viewport beyond _clampOffsetForIOS()'s 1pt rounding deadband. Otherwise
+    // sub-pixel aspect-ratio overflow causes updatePan() to clamp cursor delta
+    // to ~1px at screen center while _clampOffsetForIOS() snaps the canvas back.
+    final canPanCanvasX =
+        !isIOS || (canvasSize.width > 0 && displayW * scale > canvasSize.width + 1.5);
+    final canPanCanvasY =
+        !isIOS || (canvasSize.height > 0 && displayH * scale > canvasSize.height + 1.5);
     if (dx > 0) {
-      final maxCanvasCanMove = _displayOriginX +
-          (displayRect?.width ?? 1280) -
-          r.right.roundToDouble();
-      tryMoveCanvasX = _x + dx > cx && maxCanvasCanMove > 0;
+      final maxCanvasCanMove =
+          canPanCanvasX ? (_displayOriginX + displayW - r.right) : 0.0;
+      tryMoveCanvasX =
+          canPanCanvasX && _x + dx > cx && maxCanvasCanMove > 1.0;
       if (tryMoveCanvasX) {
         dx = min(dx, maxCanvasCanMove);
       } else {
-        final maxCursorCanMove = r.right - _x;
+        final maxX = canPanCanvasX ? r.right : (_displayOriginX + displayW);
+        final maxCursorCanMove = maxX - _x;
         dx = min(dx, maxCursorCanMove);
       }
     } else if (dx < 0) {
-      final maxCanvasCanMove = _displayOriginX - r.left.roundToDouble();
-      tryMoveCanvasX = _x + dx < cx && maxCanvasCanMove < 0;
+      final maxCanvasCanMove = canPanCanvasX ? (_displayOriginX - r.left) : 0.0;
+      tryMoveCanvasX =
+          canPanCanvasX && _x + dx < cx && maxCanvasCanMove < -1.0;
       if (tryMoveCanvasX) {
         dx = max(dx, maxCanvasCanMove);
       } else {
-        final maxCursorCanMove = r.left - _x;
+        final minX = canPanCanvasX ? r.left : _displayOriginX;
+        final maxCursorCanMove = minX - _x;
         dx = max(dx, maxCursorCanMove);
       }
     }
     var tryMoveCanvasY = false;
     if (dy > 0) {
-      final mayCanvasCanMove = _displayOriginY +
-          (displayRect?.height ?? 720) -
-          r.bottom.roundToDouble();
-      tryMoveCanvasY = _y + dy > cy && mayCanvasCanMove > 0;
+      final mayCanvasCanMove =
+          canPanCanvasY ? (_displayOriginY + displayH - r.bottom) : 0.0;
+      tryMoveCanvasY =
+          canPanCanvasY && _y + dy > cy && mayCanvasCanMove > 1.0;
       if (tryMoveCanvasY) {
         dy = min(dy, mayCanvasCanMove);
       } else {
-        final mayCursorCanMove = r.bottom - _y;
+        final maxY = canPanCanvasY ? r.bottom : (_displayOriginY + displayH);
+        final mayCursorCanMove = maxY - _y;
         dy = min(dy, mayCursorCanMove);
       }
     } else if (dy < 0) {
-      final mayCanvasCanMove = _displayOriginY - r.top.roundToDouble();
-      tryMoveCanvasY = _y + dy < cy && mayCanvasCanMove < 0;
+      final mayCanvasCanMove = canPanCanvasY ? (_displayOriginY - r.top) : 0.0;
+      tryMoveCanvasY =
+          canPanCanvasY && _y + dy < cy && mayCanvasCanMove < -1.0;
       if (tryMoveCanvasY) {
         dy = max(dy, mayCanvasCanMove);
       } else {
-        final mayCursorCanMove = r.top - _y;
+        final minY = canPanCanvasY ? r.top : _displayOriginY;
+        final mayCursorCanMove = minY - _y;
         dy = max(dy, mayCursorCanMove);
       }
     }
