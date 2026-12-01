@@ -1634,8 +1634,8 @@ class YoseiNotchControlsBar extends StatelessWidget {
         onResetZoom();
       },
       child: Container(
-        height: 28,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
+        height: 26,
+        padding: const EdgeInsets.symmetric(horizontal: 6.5),
         decoration: BoxDecoration(
           color: YoseiColors.bronzeSoft,
           borderRadius: BorderRadius.circular(999),
@@ -1649,7 +1649,7 @@ class YoseiNotchControlsBar extends StatelessWidget {
           '1×',
           style: TextStyle(
             color: YoseiColors.bronze,
-            fontSize: 11,
+            fontSize: 10.5,
             fontWeight: FontWeight.w700,
           ),
         ),
@@ -1661,8 +1661,8 @@ class YoseiNotchControlsBar extends StatelessWidget {
   Widget build(BuildContext context) {
     if (layout.isPortrait) {
       final topInset = layout.topInset;
-      const btnSize = 28.0;
-      final topPad = ((topInset - btnSize) * 0.52).clamp(6.0, 20.0);
+      const btnSize = 26.0;
+      final topPad = ((topInset - btnSize) * 0.54).clamp(6.0, 22.0);
       return Positioned(
         top: 0,
         left: 0,
@@ -1675,8 +1675,8 @@ class YoseiNotchControlsBar extends StatelessWidget {
             color: YoseiColors.bg,
             padding: EdgeInsets.only(
               top: topPad,
-              left: 10,
-              right: 10,
+              left: 8,
+              right: 8,
             ),
             alignment: Alignment.topCenter,
             child: Row(
@@ -1689,7 +1689,7 @@ class YoseiNotchControlsBar extends StatelessWidget {
                   onTap: onDisconnect,
                   size: btnSize,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 _earButton(
                   icon: touchMode
                       ? Icons.touch_app_rounded
@@ -1699,7 +1699,7 @@ class YoseiNotchControlsBar extends StatelessWidget {
                   onTap: onToggleTouchMode,
                   size: btnSize,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 _earButton(
                   icon: Icons.fit_screen_rounded,
                   active: virtualDisplayActive,
@@ -1711,7 +1711,7 @@ class YoseiNotchControlsBar extends StatelessWidget {
                 const Spacer(),
                 if (isZoomedIn) ...[
                   _zoomResetChip(),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 5),
                 ],
                 _earButton(
                   icon: keyboardOpen
@@ -1722,7 +1722,7 @@ class YoseiNotchControlsBar extends StatelessWidget {
                   onTap: onToggleKeyboard,
                   size: btnSize,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 _earButton(
                   icon: Icons.more_horiz_rounded,
                   tooltip: 'Mac Actions & Shortcuts',
@@ -1949,8 +1949,8 @@ class YoseiPersistentDock extends StatelessWidget {
   Widget build(BuildContext context) {
     final height = layout.dockBandHeight;
     if (height <= 0) return const SizedBox.shrink();
-    final iconSize = layout.isPortrait ? 28.0 : 23.0;
-    final bottomPad = layout.isPortrait ? 12.0 : 9.0;
+    final iconSize = layout.isPortrait ? 28.0 : 24.0;
+    final bottomPad = layout.dockBottomPadding;
 
     return Positioned(
       left: layout.leftInset,
@@ -1977,9 +1977,9 @@ class YoseiPersistentDock extends StatelessWidget {
                   ),
                 ),
                 padding: EdgeInsets.only(
-                  left: 8,
-                  right: 8,
-                  top: layout.isPortrait ? 4.0 : 3.0,
+                  left: 10,
+                  right: 10,
+                  top: layout.isPortrait ? 5.0 : 4.0,
                   bottom: bottomPad,
                 ),
                 alignment: Alignment.center,

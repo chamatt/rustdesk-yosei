@@ -109,6 +109,12 @@ final class VirtualDisplayManager {
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
     private var currentHiDPI: Bool = true
+    private var baseWidth: Int = 0
+    private var baseHeight: Int = 0
+    private var baseHiDPI: Bool = true
+    private var baseRefresh: Double = 60.0
+    private var isAdjustingForWindow: Bool = false
+    private var pendingWindowFitWorkItem: DispatchWorkItem?
     private var currentMode: String = "beside"
     private var savedMainDisplayID: CGDirectDisplayID?
     private var savedDockAutoHide: Bool?
@@ -222,6 +228,10 @@ final class VirtualDisplayManager {
                 let width = max(minBound, min(maxLogical, (Int(reqW.rounded()) / 2) * 2))
                 let height = max(minBound, min(maxLogical, (Int(reqH.rounded()) / 2) * 2))
                 let refresh = max(30.0, min(120.0, req.refreshRate ?? 60.0))
+                baseWidth = width
+                baseHeight = height
+                baseHiDPI = hiDPI
+                baseRefresh = refresh
                 let mode = (req.mode == "only") ? "only" : "beside"
                 if let ttl = req.ttlSeconds, ttl >= 15, ttl <= 1800 {
                     ttlSeconds = TimeInterval(ttl)
@@ -414,8 +424,13 @@ final class VirtualDisplayManager {
             restoreMainDisplayIfNeededLocked()
             virtualDisplay = nil
         }
+        pendingWindowFitWorkItem?.cancel()
+        pendingWindowFitWorkItem = nil
+        isAdjustingForWindow = false
         currentWidth = 0
         currentHeight = 0
+        baseWidth = 0
+        baseHeight = 0
         currentMode = "beside"
         savedMainDisplayID = nil
         pumpMainRunLoop(0.45)
@@ -511,20 +526,72 @@ final class VirtualDisplayManager {
         }
     }
 
-    private func fitAppWindowToVirtualDisplayLocked(pid: pid_t?) {
-        guard AXIsProcessTrusted(), let vID = virtualDisplay?.displayID else { return }
-        let targetApp = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
-            ?? NSWorkspace.shared.frontmostApplication
-        guard let app = targetApp, app.activationPolicy == .regular else { return }
-        let bounds = CGDisplayBounds(vID)
-        guard bounds.width >= 300, bounds.height >= 300 else { return }
+    private func readAXWindowSize(_ window: AXUIElement) -> CGSize? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &val) == .success,
+              let raw = val,
+              CFGetTypeID(raw) == AXValueGetTypeID() else {
+            return nil
+        }
+        var size = CGSize.zero
+        guard AXValueGetValue(raw as! AXValue, .cgSize, &size) else { return nil }
+        return size
+    }
 
-        // Keep the macOS menu bar clear (~28pt) and fill edge-to-edge below it.
-        let menuBarInset: CGFloat = 28.0
-        var targetPos = CGPoint(x: bounds.origin.x, y: bounds.origin.y + menuBarInset)
-        var targetSize = CGSize(width: bounds.width, height: max(200.0, bounds.height - menuBarInset))
+    private func setAXWindowFrame(_ window: AXUIElement, pos: CGPoint, size: CGSize) {
+        var p = pos
+        var sz = size
+        if let posVal = AXValueCreate(.cgPoint, &p) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        }
+        if let sizeVal = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+        }
+        // Re-apply position after resize in case macOS clamped the window while resizing
+        if let posVal = AXValueCreate(.cgPoint, &p) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        }
+    }
 
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    @discardableResult
+    private func applyVirtualModeInPlaceLocked(width: Int, height: Int, hiDPI: Bool) -> Bool {
+        guard let existing = virtualDisplay else { return false }
+        let settings = CGVirtualDisplaySettings()
+        settings.hiDPI = hiDPI ? 1 : 0
+        var modes: [CGVirtualDisplayMode] = [
+            CGVirtualDisplayMode(
+                width: UInt(width),
+                height: UInt(height),
+                refreshRate: CGFloat(baseRefresh)
+            )
+        ]
+        if hiDPI {
+            modes.append(
+                CGVirtualDisplayMode(
+                    width: UInt(width * 2),
+                    height: UInt(height * 2),
+                    refreshRate: CGFloat(baseRefresh)
+                )
+            )
+        }
+        settings.modes = modes
+        guard existing.apply(settings) else {
+            fputs("[yoseidesk-helper] in-place window-fit mode switch failed for \(width)x\(height)\n", stderr)
+            return false
+        }
+        currentWidth = width
+        currentHeight = height
+        currentHiDPI = hiDPI
+        let vID = existing.displayID
+        pumpMainRunLoop(0.10)
+        selectBestModeLocked(displayID: vID, targetWidth: width, targetHeight: height, hiDPI: hiDPI)
+        pumpMainRunLoop(0.08)
+        fputs("[yoseidesk-helper] auto-fitted virtual display to \(width)x\(height) \(hiDPI ? "HiDPI" : "1x")\n", stderr)
+        return true
+    }
+
+    private func standardWindowLocked(for pid: pid_t) -> AXUIElement? {
+        let appEl = AXUIElementCreateApplication(pid)
         var focusedVal: CFTypeRef?
         var winEl: AXUIElement?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedVal) == .success,
@@ -537,26 +604,127 @@ final class VirtualDisplayManager {
                 winEl = first
             }
         }
-        guard let window = winEl else { return }
-
-        // Skip native macOS full-screen spaces or sheets/popovers
+        guard let window = winEl else { return nil }
         var subroleVal: CFTypeRef?
         if AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleVal) == .success,
            let subrole = subroleVal as? String,
            subrole != (kAXStandardWindowSubrole as String) {
+            return nil
+        }
+        return window
+    }
+
+    private func fitAppWindowToVirtualDisplayLocked(pid: pid_t?) {
+        guard !isAdjustingForWindow,
+              AXIsProcessTrusted(),
+              let vID = virtualDisplay?.displayID else { return }
+        let targetApp = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+            ?? NSWorkspace.shared.frontmostApplication
+        guard let app = targetApp, app.activationPolicy == .regular else { return }
+        let bounds = CGDisplayBounds(vID)
+        guard bounds.width >= 300, bounds.height >= 300 else { return }
+        guard let window = standardWindowLocked(for: app.processIdentifier) else { return }
+
+        pendingWindowFitWorkItem?.cancel()
+        pendingWindowFitWorkItem = nil
+
+        let menuBarInset: CGFloat = 28.0
+        let bW = baseWidth > 0 ? baseWidth : Int(bounds.width)
+        let bH = baseHeight > 0 ? baseHeight : Int(bounds.height)
+        let baseTargetH = max(200.0, CGFloat(bH) - menuBarInset)
+        let basePos = CGPoint(x: bounds.origin.x, y: bounds.origin.y + menuBarInset)
+        let baseSize = CGSize(width: CGFloat(bW), height: baseTargetH)
+
+        // Attempt to fit the window to the user's baseline iPhone-scaled display size first.
+        setAXWindowFrame(window, pos: basePos, size: baseSize)
+
+        let isCurrentlyExpanded = (currentWidth != bW || currentHeight != bH || currentHiDPI != baseHiDPI)
+        if !isCurrentlyExpanded,
+           let actual = readAXWindowSize(window),
+           actual.width <= CGFloat(bW) + 14.0,
+           actual.height <= baseTargetH + 14.0 {
+            // Fits cleanly inside baseline display — zero mode switch needed.
             return
         }
 
-        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        // Either the app refused to shrink to baseline width/height, or we are expanded and
+        // may be able to restore baseline now. Wait briefly for async (Electron) layout, then adapt.
+        let targetPid = app.processIdentifier
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  !self.isAdjustingForWindow,
+                  self.virtualDisplay != nil,
+                  self.autoFillWindowsEnabled,
+                  AXIsProcessTrusted() else { return }
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != targetPid {
+                return
+            }
+            guard let vIDNow = self.virtualDisplay?.displayID,
+                  let winNow = self.standardWindowLocked(for: targetPid) else { return }
+            let boundsNow = CGDisplayBounds(vIDNow)
+            let bWNow = self.baseWidth > 0 ? self.baseWidth : Int(boundsNow.width)
+            let bHNow = self.baseHeight > 0 ? self.baseHeight : Int(boundsNow.height)
+            let baseTargetHNow = max(200.0, CGFloat(bHNow) - menuBarInset)
+
+            // Re-assert baseline size once in case the app was still moving across displays.
+            self.setAXWindowFrame(
+                winNow,
+                pos: CGPoint(x: boundsNow.origin.x, y: boundsNow.origin.y + menuBarInset),
+                size: CGSize(width: CGFloat(bWNow), height: baseTargetHNow)
+            )
+            guard let actual = self.readAXWindowSize(winNow) else { return }
+
+            let overflowsBase = actual.width > CGFloat(bWNow) + 16.0
+                || actual.height > baseTargetHNow + 16.0
+
+            if overflowsBase {
+                // Proportionally scale up the virtual display (preserving exact iPhone aspect ratio)
+                // so the non-collapsible window fits 100% inside the iPhone screen with zero clipping.
+                let winW = min(Double(actual.width), 1600.0)
+                let winH = min(Double(actual.height) + Double(menuBarInset), 2800.0)
+                let scaleK = max(winW / Double(bWNow), winH / Double(bHNow))
+                var desiredW = Double(bWNow) * scaleK
+                var desiredH = Double(bHNow) * scaleK
+                let useHiDPI = self.baseHiDPI && max(desiredW, desiredH) <= 1920.0
+                let maxLogical = useHiDPI ? 1920.0 : 3840.0
+                if max(desiredW, desiredH) > maxLogical {
+                    let clampK = maxLogical / max(desiredW, desiredH)
+                    desiredW *= clampK
+                    desiredH *= clampK
+                }
+                let targetW = max(bWNow, Int(ceil(desiredW / 2.0)) * 2)
+                let targetH = max(bHNow, Int(ceil(desiredH / 2.0)) * 2)
+
+                let needsSwitch = abs(targetW - self.currentWidth) > 16
+                    || abs(targetH - self.currentHeight) > 16
+                    || useHiDPI != self.currentHiDPI
+                if needsSwitch {
+                    self.isAdjustingForWindow = true
+                    _ = self.applyVirtualModeInPlaceLocked(width: targetW, height: targetH, hiDPI: useHiDPI)
+                    self.isAdjustingForWindow = false
+                }
+                let fittedBounds = CGDisplayBounds(vIDNow)
+                self.setAXWindowFrame(
+                    winNow,
+                    pos: CGPoint(x: fittedBounds.origin.x, y: fittedBounds.origin.y + menuBarInset),
+                    size: CGSize(width: fittedBounds.width, height: max(200.0, fittedBounds.height - menuBarInset))
+                )
+            } else if self.currentWidth != bWNow || self.currentHeight != bHNow || self.currentHiDPI != self.baseHiDPI {
+                // App collapses cleanly into baseline — restore crisp baseline display scale.
+                self.isAdjustingForWindow = true
+                _ = self.applyVirtualModeInPlaceLocked(width: bWNow, height: bHNow, hiDPI: self.baseHiDPI)
+                self.isAdjustingForWindow = false
+                let restoredBounds = CGDisplayBounds(vIDNow)
+                self.setAXWindowFrame(
+                    winNow,
+                    pos: CGPoint(x: restoredBounds.origin.x, y: restoredBounds.origin.y + menuBarInset),
+                    size: CGSize(width: restoredBounds.width, height: max(200.0, restoredBounds.height - menuBarInset))
+                )
+            }
         }
-        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
-        }
-        // Re-apply position after resize in case macOS clamped the window while expanding
-        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
-        }
+        pendingWindowFitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
     }
 
     func fillFrontWindow() -> DisplayResponse {

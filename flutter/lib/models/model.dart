@@ -2017,8 +2017,17 @@ class ImageModel with ChangeNotifier {
       }
     }
     if (_disposeIfStale(image, isCurrentSession)) return;
+    final prevW = _image?.width;
+    final prevH = _image?.height;
     _image?.dispose();
     _image = image;
+    if (isIOS &&
+        image != null &&
+        prevW != null &&
+        prevH != null &&
+        (prevW != image.width || prevH != image.height)) {
+      parent.target?.canvasModel.updateViewStyle(refreshMousePos: false);
+    }
     if (image != null) notifyListeners();
   }
 
@@ -2044,12 +2053,16 @@ class ImageModel with ChangeNotifier {
     final canvasModel = parent.target!.canvasModel;
     final size = canvasModel.getSize();
     if (isIOS) {
-      // Fit cleanly inside the unobstructed zoomed-out frame (below the
-      // Dynamic Island / notch bar and above the persistent bottom safe-area dock).
-      final dockH = canvasModel.getYoseiDockBandHeight();
-      final fitH = (size.height - dockH).clamp(1.0, 10000.0);
-      final xscale = size.width / _image!.width;
-      final yscale = fitH / _image!.height;
+      // Fit cleanly inside the stable unobstructed zoomed-out frame (below the
+      // Dynamic Island / notch bar and above the persistent bottom safe-area dock),
+      // independent of transient soft-keyboard height so opening the keyboard
+      // keeps 1x scale intact and never falsely shows the zoom-reset chip.
+      final mediaData = MediaQueryData.fromView(ui.window);
+      final fitSize =
+          YoseiSafeLayout.compute(mediaData, includeKeyboard: false)
+              .zoomedOutFitSize;
+      final xscale = fitSize.width / _image!.width;
+      final yscale = fitSize.height / _image!.height;
       if (yscale > 0 && (xscale / yscale - 1.0).abs() < 0.04) {
         return max(xscale, yscale);
       }

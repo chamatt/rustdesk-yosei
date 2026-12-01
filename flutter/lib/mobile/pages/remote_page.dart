@@ -430,16 +430,30 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     } else {
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosKeyboardWorkaroundTimer = null;
-      if (isIOS && _showEdit) {
-        _iosKeyboardShownForEdit = true;
+      if (isIOS) {
+        if (_showEdit) {
+          _iosKeyboardShownForEdit = true;
+        }
+        // Keep the iOS status bar hidden while typing so notch-ear controls remain
+        // visible and tappable instead of being covered/intercepted by the status bar.
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+        _timer?.cancel();
+        _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+          if (!mounted || !_showEdit) return;
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+          if (!_mobileFocusNode.hasFocus) {
+            _mobileFocusNode.requestFocus();
+          }
+        });
+      } else {
+        _timer?.cancel();
+        _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+          if (!mounted || !_showEdit) return;
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+              overlays: SystemUiOverlay.values);
+          _mobileFocusNode.requestFocus();
+        });
       }
-      _timer?.cancel();
-      _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!mounted || !_showEdit) return;
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-            overlays: SystemUiOverlay.values);
-        _mobileFocusNode.requestFocus();
-      });
     }
     // update for Scaffold
     setState(() {});

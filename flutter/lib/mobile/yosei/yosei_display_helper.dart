@@ -134,6 +134,7 @@ class YoseiSafeLayout {
   final double leftInset;
   final double rightInset;
   final double dockBandHeight;
+  final double dockBottomPadding;
   final Size canvasWidgetSize;
   final Size zoomedOutFitSize;
   final bool isPortrait;
@@ -143,6 +144,7 @@ class YoseiSafeLayout {
     required this.leftInset,
     required this.rightInset,
     required this.dockBandHeight,
+    required this.dockBottomPadding,
     required this.canvasWidgetSize,
     required this.zoomedOutFitSize,
     required this.isPortrait,
@@ -163,11 +165,20 @@ class YoseiSafeLayout {
     final rightInset = mq.padding.right;
     final kb = includeKeyboard ? mq.viewInsets.bottom : 0.0;
     final keyboardOpen = kb > 40.0;
-    final dockBandHeight = keyboardOpen
+    // Clear the iOS home-indicator / multitasking swipe strip (~22-26pt portrait,
+    // ~17pt landscape) so scrolling the persistent dock never triggers app switching.
+    final dockBottomPadding = keyboardOpen
         ? 0.0
         : (isPortrait
-            ? (mq.padding.bottom > 20 ? mq.padding.bottom + 18.0 : 52.0)
-            : (mq.padding.bottom > 10 ? mq.padding.bottom + 21.0 : 42.0));
+            ? (mq.padding.bottom > 16
+                ? (mq.padding.bottom - 8.0).clamp(24.0, 32.0)
+                : 20.0)
+            : (mq.padding.bottom > 10
+                ? (mq.padding.bottom - 3.0).clamp(17.0, 24.0)
+                : 14.0));
+    final dockBandHeight = keyboardOpen
+        ? 0.0
+        : (dockBottomPadding + (isPortrait ? 40.0 : 34.0));
     final w = (mq.size.width - leftInset - rightInset).clamp(1.0, 10000.0);
     final h = (mq.size.height - topInset - kb - extraBottomOverlay)
         .clamp(1.0, 10000.0);
@@ -177,6 +188,7 @@ class YoseiSafeLayout {
       leftInset: leftInset,
       rightInset: rightInset,
       dockBandHeight: dockBandHeight,
+      dockBottomPadding: dockBottomPadding,
       canvasWidgetSize: Size(w, h),
       zoomedOutFitSize: Size(w, fitH),
       isPortrait: isPortrait,
