@@ -320,12 +320,14 @@ class YoseiMacKeyboardBar extends StatefulWidget {
   final InputModel inputModel;
   final SessionID sessionId;
   final VoidCallback onDismissKeyboard;
+  final VoidCallback? onSwitchToCustomKeys;
 
   const YoseiMacKeyboardBar({
     super.key,
     required this.inputModel,
     required this.sessionId,
     required this.onDismissKeyboard,
+    this.onSwitchToCustomKeys,
   });
 
   @override
@@ -414,6 +416,9 @@ class _YoseiMacKeyboardBarState extends State<YoseiMacKeyboardBar> {
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
+                if (widget.onSwitchToCustomKeys != null)
+                  _keyCap('Mac Keys', widget.onSwitchToCustomKeys!,
+                      active: true),
                 _keyCap('Esc', () => im.inputKey('VK_ESCAPE')),
                 _keyCap('Tab', () => im.inputKey('VK_TAB')),
                 _keyCap('⌃', () => setState(() => im.ctrl = !im.ctrl),

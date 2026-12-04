@@ -13,6 +13,13 @@ enum YoseiDisplayMode {
   only,
 }
 
+enum YoseiDeckMode {
+  collapsed,
+  trackpad,
+  keyboard,
+  systemKeyboard,
+}
+
 enum YoseiDensity {
   large, // ~1.48x logical scale (clamped to 600pt macOS Retina @2x floor; crispest & largest)
   balanced, // ~1.65x logical scale (Retina @2x comfortable workspace)
@@ -127,71 +134,164 @@ class HelperHealth {
   });
 }
 
-/// Unified iOS safe-area chrome geometry shared across CanvasModel, ImageModel,
-/// virtual display sizing, notch-ear top controls, and the persistent bottom dock.
+/// Unified iOS safe-area & Split-Deck geometry shared across CanvasModel,
+/// ImageModel, virtual display sizing, and the bottom YoseiControlDeck.
 class YoseiSafeLayout {
+  /// Active Split-Deck state shared synchronously with CanvasModel / ImageModel.
+  static YoseiDeckMode activeDeckMode = YoseiDeckMode.trackpad;
+  static double activeExpandedDeckHeight = 0.0;
+
+  static void setDeckState(YoseiDeckMode mode, double expandedHeight) {
+    activeDeckMode = mode;
+    activeExpandedDeckHeight = expandedHeight;
+  }
+
+  static double defaultExpandedDeckHeight(MediaQueryData mq) {
+    final isPortrait = mq.size.height >= mq.size.width;
+    if (isPortrait) {
+      return (mq.size.height * 0.365).clamp(286.0, 328.0);
+    }
+    return (mq.size.height * 0.45).clamp(186.0, 232.0);
+  }
+
+  static double minExpandedDeckHeight(MediaQueryData mq) {
+    final isPortrait = mq.size.height >= mq.size.width;
+    return isPortrait ? 236.0 : 168.0;
+  }
+
+  static double maxExpandedDeckHeight(MediaQueryData mq) {
+    final isPortrait = mq.size.height >= mq.size.width;
+    return isPortrait
+        ? (mq.size.height * 0.54).clamp(320.0, 440.0)
+        : (mq.size.height * 0.56).clamp(210.0, 290.0);
+  }
+
   final double topInset;
   final double leftInset;
   final double rightInset;
+  final double bottomDeckInset;
+  final double deckCardHeight;
+  final double deckBottomPadding;
   final double dockBandHeight;
   final double dockBottomPadding;
   final Size canvasWidgetSize;
   final Size zoomedOutFitSize;
   final bool isPortrait;
+  final YoseiDeckMode deckMode;
 
   const YoseiSafeLayout({
     required this.topInset,
     required this.leftInset,
     required this.rightInset,
+    required this.bottomDeckInset,
+    required this.deckCardHeight,
+    required this.deckBottomPadding,
     required this.dockBandHeight,
     required this.dockBottomPadding,
     required this.canvasWidgetSize,
     required this.zoomedOutFitSize,
     required this.isPortrait,
+    required this.deckMode,
   });
 
   static YoseiSafeLayout compute(
     MediaQueryData mq, {
     bool includeKeyboard = true,
     double extraBottomOverlay = 0.0,
+    YoseiDeckMode? overrideDeckMode,
+    double? overrideExpandedDeckHeight,
   }) {
     final isPortrait = mq.size.height >= mq.size.width;
+    // Leave iOS status bar completely untouched at the top; frame the Mac canvas
+    // cleanly underneath with subtle side breathing room in portrait.
     final topInset = isPortrait
-        ? (mq.padding.top > 0 ? mq.padding.top : 44.0)
-        : mq.padding.top;
+        ? (mq.padding.top > 0 ? mq.padding.top + 4.0 : 48.0)
+        : (mq.padding.top > 0 ? mq.padding.top + 2.0 : 6.0);
     final leftInset = isPortrait
-        ? mq.padding.left
-        : (mq.padding.left > 0 ? mq.padding.left : 52.0);
-    final rightInset = mq.padding.right;
+        ? (mq.padding.left > 0 ? mq.padding.left : 6.0)
+        : (mq.padding.left > 0 ? mq.padding.left + 4.0 : 48.0);
+    final rightInset = isPortrait
+        ? (mq.padding.right > 0 ? mq.padding.right : 6.0)
+        : (mq.padding.right > 0 ? mq.padding.right + 4.0 : 12.0);
+
     final kb = includeKeyboard ? mq.viewInsets.bottom : 0.0;
-    final keyboardOpen = kb > 40.0;
-    // Clear the iOS home-indicator / multitasking swipe strip (~22-26pt portrait,
-    // ~17pt landscape) so scrolling the persistent dock never triggers app switching.
-    final dockBottomPadding = keyboardOpen
-        ? 0.0
-        : (isPortrait
+    final sysKeyboardOpen = kb > 40.0;
+    final mode = sysKeyboardOpen
+        ? YoseiDeckMode.systemKeyboard
+        : (overrideDeckMode ?? activeDeckMode);
+
+    double deckBottomPadding;
+    double deckCardHeight;
+    double bottomDeckInset;
+
+    if (mode == YoseiDeckMode.systemKeyboard) {
+      deckBottomPadding = 0.0;
+      deckCardHeight = 0.0;
+      if (sysKeyboardOpen) {
+        // Reserve space for the 2-row YoseiMacKeyboardBar docked right above UIKit's keyboard.
+        bottomDeckInset = 90.0;
+      } else {
+        // When measuring stable viewport (includeKeyboard: false), keep expanded deck inset
+        // so toggling UIKit's system keyboard never resizes the Mac virtual display.
+        final rawExp = overrideExpandedDeckHeight ?? activeExpandedDeckHeight;
+        final expH = (rawExp > 0 ? rawExp : defaultExpandedDeckHeight(mq))
+            .clamp(minExpandedDeckHeight(mq), maxExpandedDeckHeight(mq));
+        final expPad = isPortrait
             ? (mq.padding.bottom > 16
-                ? (mq.padding.bottom - 8.0).clamp(24.0, 32.0)
-                : 20.0)
+                ? (mq.padding.bottom - 14.0).clamp(12.0, 20.0)
+                : 10.0)
             : (mq.padding.bottom > 10
-                ? (mq.padding.bottom - 3.0).clamp(17.0, 24.0)
-                : 14.0));
-    final dockBandHeight = keyboardOpen
-        ? 0.0
-        : (dockBottomPadding + (isPortrait ? 40.0 : 34.0));
+                ? (mq.padding.bottom - 8.0).clamp(8.0, 14.0)
+                : 8.0);
+        bottomDeckInset = expH + expPad + 8.0;
+      }
+    } else if (mode == YoseiDeckMode.collapsed) {
+      // Clear the iOS home-indicator / multitasking swipe strip cleanly.
+      deckBottomPadding = isPortrait
+          ? (mq.padding.bottom > 16
+              ? (mq.padding.bottom - 10.0).clamp(20.0, 28.0)
+              : 16.0)
+          : (mq.padding.bottom > 10
+              ? (mq.padding.bottom - 4.0).clamp(14.0, 20.0)
+              : 10.0);
+      deckCardHeight = isPortrait ? 48.0 : 42.0;
+      bottomDeckInset = deckCardHeight + deckBottomPadding + 8.0;
+    } else {
+      // Expanded Split-Deck (Trackpad or Custom Mac Keyboard).
+      deckBottomPadding = isPortrait
+          ? (mq.padding.bottom > 16
+              ? (mq.padding.bottom - 14.0).clamp(12.0, 20.0)
+              : 10.0)
+          : (mq.padding.bottom > 10
+              ? (mq.padding.bottom - 8.0).clamp(8.0, 14.0)
+              : 8.0);
+      final rawExp = overrideExpandedDeckHeight ?? activeExpandedDeckHeight;
+      final minH = minExpandedDeckHeight(mq);
+      final maxH = maxExpandedDeckHeight(mq);
+      deckCardHeight = (rawExp > 0 ? rawExp : defaultExpandedDeckHeight(mq))
+          .clamp(minH, maxH);
+      bottomDeckInset = deckCardHeight + deckBottomPadding + 8.0;
+    }
+
     final w = (mq.size.width - leftInset - rightInset).clamp(1.0, 10000.0);
-    final h = (mq.size.height - topInset - kb - extraBottomOverlay)
-        .clamp(1.0, 10000.0);
-    final fitH = (h - dockBandHeight).clamp(1.0, 10000.0);
+    final h = (mq.size.height - topInset - bottomDeckInset - kb - extraBottomOverlay)
+        .clamp(120.0, 10000.0);
+    final viewportSize = Size(w, h);
+
     return YoseiSafeLayout(
       topInset: topInset,
       leftInset: leftInset,
       rightInset: rightInset,
-      dockBandHeight: dockBandHeight,
-      dockBottomPadding: dockBottomPadding,
-      canvasWidgetSize: Size(w, h),
-      zoomedOutFitSize: Size(w, fitH),
+      bottomDeckInset: bottomDeckInset,
+      deckCardHeight: deckCardHeight,
+      deckBottomPadding: deckBottomPadding,
+      // Canvas ends cleanly above the deck, so zero internal dock overlap band.
+      dockBandHeight: 0.0,
+      dockBottomPadding: deckBottomPadding,
+      canvasWidgetSize: viewportSize,
+      zoomedOutFitSize: viewportSize,
       isPortrait: isPortrait,
+      deckMode: mode,
     );
   }
 }
@@ -268,6 +368,39 @@ class YoseiPrefs {
   static const _kHideDock = 'yosei-hide-dock';
   static const _kAutoFillWindows = 'yosei-auto-fill-windows';
   static const _kAutoKeyboard = 'yosei-auto-keyboard';
+  static const _kDeckMode = 'yosei-deck-mode';
+  static const _kDeckHeight = 'yosei-deck-height';
+
+  static YoseiDeckMode get deckMode {
+    final v = bind.mainGetLocalOption(key: _kDeckMode);
+    switch (v) {
+      case 'collapsed':
+        return YoseiDeckMode.collapsed;
+      case 'keyboard':
+        return YoseiDeckMode.keyboard;
+      case 'trackpad':
+      default:
+        return YoseiDeckMode.trackpad;
+    }
+  }
+
+  static Future<void> setDeckMode(YoseiDeckMode mode) async {
+    if (mode == YoseiDeckMode.systemKeyboard) return;
+    final v = mode == YoseiDeckMode.collapsed
+        ? 'collapsed'
+        : (mode == YoseiDeckMode.keyboard ? 'keyboard' : 'trackpad');
+    await bind.mainSetLocalOption(key: _kDeckMode, value: v);
+  }
+
+  static double get deckExpandedHeight {
+    final v = bind.mainGetLocalOption(key: _kDeckHeight);
+    return double.tryParse(v) ?? 0.0;
+  }
+
+  static Future<void> setDeckExpandedHeight(double height) async {
+    await bind.mainSetLocalOption(
+        key: _kDeckHeight, value: height.round().toString());
+  }
 
   static bool get autoKeyboard {
     final v = bind.mainGetLocalOption(key: _kAutoKeyboard);
