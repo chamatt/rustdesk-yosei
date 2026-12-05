@@ -14,7 +14,7 @@ import 'yosei_theme.dart';
 
 enum _MacKeyPage { abc, symbols }
 
-enum _ModState { off, armed, locked }
+enum YoseiModState { off, armed, locked }
 
 /// Nimvo-inspired resizable Liquid Glass bottom Control Deck for YoseiDesk iOS.
 ///
@@ -36,6 +36,13 @@ class YoseiControlDeck extends StatefulWidget {
   final ValueChanged<double> onLiveHeightChanged;
   final ValueChanged<double> onHeightCommitted;
   final VoidCallback onOpenSystemKeyboard;
+  final VoidCallback onDismissSystemKeyboard;
+  final YoseiModState sysCtrlState;
+  final YoseiModState sysAltState;
+  final YoseiModState sysCmdState;
+  final YoseiModState sysShiftState;
+  final ValueChanged<String> onToggleSystemModifier;
+  final VoidCallback onConsumeArmedSystemModifiers;
   final VoidCallback onOpenScreens;
   final VoidCallback onOpenActions;
   final VoidCallback onFillWindow;
@@ -57,6 +64,13 @@ class YoseiControlDeck extends StatefulWidget {
     required this.onLiveHeightChanged,
     required this.onHeightCommitted,
     required this.onOpenSystemKeyboard,
+    required this.onDismissSystemKeyboard,
+    required this.sysCtrlState,
+    required this.sysAltState,
+    required this.sysCmdState,
+    required this.sysShiftState,
+    required this.onToggleSystemModifier,
+    required this.onConsumeArmedSystemModifiers,
     required this.onOpenScreens,
     required this.onOpenActions,
     required this.onFillWindow,
@@ -73,6 +87,7 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
   _MacKeyPage _keyPage = _MacKeyPage.abc;
   YoseiDeckMode _lastExpandedMode = YoseiDeckMode.trackpad;
   double? _dragHeight;
+  bool _showSysFnRow = false;
 
   @override
   void didUpdateWidget(covariant YoseiControlDeck oldWidget) {
@@ -258,16 +273,18 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
     );
   }
 
-  Widget _buildLayoutSwitcherPill() {
-    final label = widget.mode == YoseiDeckMode.trackpad
-        ? 'Pad'
-        : (_keyPage == _MacKeyPage.abc ? 'ABC' : '#+=');
+  Widget _buildLayoutSwitcherPill({bool isSystemKb = false}) {
+    final label = isSystemKb
+        ? 'iOS'
+        : (widget.mode == YoseiDeckMode.trackpad
+            ? 'Pad'
+            : (_keyPage == _MacKeyPage.abc ? 'Mac' : '#+='));
 
     return PopupMenuButton<String>(
       tooltip: 'Input Mode',
       color: const Color(0xFF1A1E2A),
       elevation: 12,
-      offset: const Offset(0, -196),
+      offset: const Offset(0, -210),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: Colors.white.withOpacity(0.14), width: 0.8),
@@ -275,6 +292,12 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
       onSelected: (val) {
         HapticFeedback.selectionClick();
         switch (val) {
+          case 'ios':
+            widget.onOpenSystemKeyboard();
+            break;
+          case 'pad':
+            widget.onModeChanged(YoseiDeckMode.trackpad);
+            break;
           case 'abc':
             setState(() => _keyPage = _MacKeyPage.abc);
             widget.onModeChanged(YoseiDeckMode.keyboard);
@@ -283,28 +306,26 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
             setState(() => _keyPage = _MacKeyPage.symbols);
             widget.onModeChanged(YoseiDeckMode.keyboard);
             break;
-          case 'pad':
-            widget.onModeChanged(YoseiDeckMode.trackpad);
-            break;
-          case 'ios':
-            widget.onOpenSystemKeyboard();
-            break;
           case 'collapse':
             widget.onModeChanged(YoseiDeckMode.collapsed);
             break;
         }
       },
       itemBuilder: (ctx) => [
-        _menuRow('abc', Icons.keyboard_rounded, 'Mac Keyboard (ABC)',
-            selected: widget.mode == YoseiDeckMode.keyboard &&
-                _keyPage == _MacKeyPage.abc),
-        _menuRow('sym', Icons.code_rounded, 'Symbols & Arrows (#+=)',
-            selected: widget.mode == YoseiDeckMode.keyboard &&
-                _keyPage == _MacKeyPage.symbols),
+        _menuRow('ios', Icons.keyboard_rounded, 'iOS Keyboard',
+            selected: isSystemKb),
         _menuRow('pad', Icons.touch_app_rounded, 'Thumb Trackpad',
-            selected: widget.mode == YoseiDeckMode.trackpad),
+            selected: !isSystemKb && widget.mode == YoseiDeckMode.trackpad),
         const PopupMenuDivider(height: 8),
-        _menuRow('ios', Icons.language_rounded, 'iOS System Keyboard'),
+        _menuRow('abc', Icons.keyboard_alt_outlined, 'Mac Keys (ABC)',
+            selected: !isSystemKb &&
+                widget.mode == YoseiDeckMode.keyboard &&
+                _keyPage == _MacKeyPage.abc),
+        _menuRow('sym', Icons.code_rounded, 'Symbols & F-Keys (#+=)',
+            selected: !isSystemKb &&
+                widget.mode == YoseiDeckMode.keyboard &&
+                _keyPage == _MacKeyPage.symbols),
+        const PopupMenuDivider(height: 8),
         _menuRow('collapse', Icons.keyboard_arrow_down_rounded, 'Collapse Deck'),
       ],
       child: Container(
@@ -415,8 +436,8 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
                 children: [
                   _toolbarIconButton(
                     icon: Icons.keyboard_rounded,
-                    tooltip: 'Mac Keyboard',
-                    onTap: () => widget.onModeChanged(YoseiDeckMode.keyboard),
+                    tooltip: 'iOS Keyboard',
+                    onTap: widget.onOpenSystemKeyboard,
                   ),
                   const SizedBox(width: 5),
                   _toolbarIconButton(
@@ -493,7 +514,7 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
 
   Widget _buildExpandedDeck() {
     final layout = widget.layout;
-    final isTrackpad = widget.mode == YoseiDeckMode.trackpad;
+    final isTrackpad = widget.mode != YoseiDeckMode.keyboard;
 
     return Positioned(
       left: layout.leftInset,
@@ -592,20 +613,22 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
                               : const SizedBox.shrink(),
                         ),
                         const SizedBox(width: 5),
-                        // Primary one-tap Keyboard <-> Trackpad toggle.
+                        // Primary one-tap iOS Keyboard <-> Trackpad toggle.
                         _toolbarIconButton(
                           icon: isTrackpad
                               ? Icons.keyboard_rounded
                               : Icons.touch_app_rounded,
                           active: true,
                           tooltip: isTrackpad
-                              ? 'Switch to Mac Keyboard'
+                              ? 'Open iOS Keyboard'
                               : 'Switch to Thumb Trackpad',
-                          onTap: () => widget.onModeChanged(
-                            isTrackpad
-                                ? YoseiDeckMode.keyboard
-                                : YoseiDeckMode.trackpad,
-                          ),
+                          onTap: () {
+                            if (isTrackpad) {
+                              widget.onOpenSystemKeyboard();
+                            } else {
+                              widget.onModeChanged(YoseiDeckMode.trackpad);
+                            }
+                          },
                         ),
                       ],
                     ),
@@ -651,14 +674,331 @@ class _YoseiControlDeckState extends State<YoseiControlDeck> {
     );
   }
 
+  Widget _sysKeyPill(
+    String label,
+    VoidCallback onTap, {
+    IconData? icon,
+    YoseiModState modState = YoseiModState.off,
+    bool accent = false,
+    double minWidth = 34,
+  }) {
+    final isModActive = modState != YoseiModState.off;
+    final isLocked = modState == YoseiModState.locked;
+    final Color bg;
+    if (isLocked || accent) {
+      bg = YoseiColors.bronze;
+    } else if (isModActive) {
+      bg = YoseiColors.bronze.withOpacity(0.28);
+    } else {
+      bg = const Color(0xFF3A3A3F);
+    }
+    final fg = (isLocked || accent)
+        ? YoseiColors.primaryButtonFg
+        : (isModActive ? const Color(0xFFF6CFA3) : YoseiColors.textPrimary);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2.2),
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(8.5),
+        child: InkWell(
+          canRequestFocus: false,
+          borderRadius: BorderRadius.circular(8.5),
+          onTap: () {
+            HapticFeedback.lightImpact();
+            onTap();
+          },
+          child: Container(
+            constraints: BoxConstraints(minWidth: minWidth, minHeight: 30),
+            padding: const EdgeInsets.symmetric(horizontal: 8.5),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8.5),
+              border: Border.all(
+                color: isModActive
+                    ? YoseiColors.bronze.withOpacity(0.8)
+                    : Colors.white.withOpacity(0.10),
+                width: 0.7,
+              ),
+            ),
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.center,
+              children: [
+                icon != null
+                    ? Icon(icon, size: 15.5, color: fg)
+                    : Text(
+                        label,
+                        style: TextStyle(
+                          color: fg,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.1,
+                        ),
+                      ),
+                if (isLocked)
+                  Positioned(
+                    top: -2,
+                    right: -4,
+                    child: Container(
+                      width: 4,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: YoseiColors.primaryButtonFg.withOpacity(0.85),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _sendSysControlKey(String vkName) {
+    widget.ffi.inputModel.inputKey(vkName);
+    widget.onConsumeArmedSystemModifiers();
+  }
+
+  /// New Liquid Glass Split-Deck header card docked cleanly right above the
+  /// native iOS keyboard, replacing the legacy 2-row modifier bar.
+  Widget _buildSystemKeyboardHeaderBar() {
+    final layout = widget.layout;
+    final sid = widget.sessionId;
+
+    return Positioned(
+      left: layout.leftInset,
+      right: layout.rightInset,
+      bottom: layout.deckBottomPadding,
+      height: layout.deckCardHeight,
+      child: Focus(
+        canRequestFocus: false,
+        descendantsAreFocusable: false,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(18),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(8, 5, 8, 5),
+              decoration: BoxDecoration(
+                color: const Color(0xF2161922),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: Colors.white.withOpacity(0.14),
+                  width: 0.85,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.42),
+                    blurRadius: 18,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  // Row 1: Unified Split-Deck utility toolbar + live Mac apps.
+                  SizedBox(
+                    height: 34,
+                    child: Row(
+                      children: [
+                        _buildLayoutSwitcherPill(isSystemKb: true),
+                        const SizedBox(width: 5),
+                        _toolbarIconButton(
+                          icon: Icons.tune_rounded,
+                          tooltip: 'Mac Controls & Disconnect',
+                          onTap: widget.onOpenActions,
+                        ),
+                        const SizedBox(width: 5),
+                        _toolbarIconButton(
+                          icon: Icons.desktop_mac_rounded,
+                          accentDot: widget.virtualDisplayActive,
+                          tooltip: 'Displays & Virtual Fit',
+                          onTap: widget.onOpenScreens,
+                        ),
+                        const SizedBox(width: 5),
+                        _toolbarIconButton(
+                          icon: Icons.crop_free_rounded,
+                          tooltip: 'Fill Window (Hold for Spotlight)',
+                          onTap: widget.onFillWindow,
+                          onLongPress: widget.onSpotlight,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: widget.apps.isNotEmpty
+                              ? ListView.builder(
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  itemCount: widget.apps.length,
+                                  itemBuilder: (_, idx) => _buildAppIconTile(
+                                    widget.apps[idx],
+                                    size: 26,
+                                  ),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                        const SizedBox(width: 5),
+                        // One-tap drop back to Thumb Trackpad.
+                        _toolbarIconButton(
+                          icon: Icons.touch_app_rounded,
+                          active: true,
+                          tooltip: 'Switch to Thumb Trackpad',
+                          onTap: () =>
+                              widget.onModeChanged(YoseiDeckMode.trackpad),
+                        ),
+                        const SizedBox(width: 5),
+                        _toolbarIconButton(
+                          icon: Icons.keyboard_hide_rounded,
+                          tooltip: 'Hide Keyboard',
+                          onTap: widget.onDismissSystemKeyboard,
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (layout.isPortrait) ...[
+                    const SizedBox(height: 5),
+                    // Row 2: Slim iOS-native-style Mac modifiers, arrows & shortcuts.
+                    SizedBox(
+                      height: 31,
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        physics: const BouncingScrollPhysics(),
+                        child: Row(
+                          children: _showSysFnRow
+                              ? [
+                                  _sysKeyPill(
+                                    'fn',
+                                    () => setState(() => _showSysFnRow = false),
+                                    accent: true,
+                                  ),
+                                  for (var i = 1; i <= 12; i++)
+                                    _sysKeyPill(
+                                      'F$i',
+                                      () => _sendSysControlKey('VK_F$i'),
+                                    ),
+                                ]
+                              : [
+                                  _sysKeyPill(
+                                    'esc',
+                                    () => _sendSysControlKey('VK_ESCAPE'),
+                                  ),
+                                  _sysKeyPill(
+                                    'tab',
+                                    () => _sendSysControlKey('VK_TAB'),
+                                  ),
+                                  _sysKeyPill(
+                                    '⌃',
+                                    () =>
+                                        widget.onToggleSystemModifier('ctrl'),
+                                    modState: widget.sysCtrlState,
+                                  ),
+                                  _sysKeyPill(
+                                    '⌥',
+                                    () => widget.onToggleSystemModifier('alt'),
+                                    modState: widget.sysAltState,
+                                  ),
+                                  _sysKeyPill(
+                                    '⌘',
+                                    () => widget.onToggleSystemModifier('cmd'),
+                                    modState: widget.sysCmdState,
+                                  ),
+                                  _sysKeyPill(
+                                    '⇧',
+                                    () =>
+                                        widget.onToggleSystemModifier('shift'),
+                                    modState: widget.sysShiftState,
+                                  ),
+                                  _sysKeyPill(
+                                    '',
+                                    () => _sendSysControlKey('VK_LEFT'),
+                                    icon: Icons.keyboard_arrow_left_rounded,
+                                    minWidth: 32,
+                                  ),
+                                  _sysKeyPill(
+                                    '',
+                                    () => _sendSysControlKey('VK_UP'),
+                                    icon: Icons.keyboard_arrow_up_rounded,
+                                    minWidth: 32,
+                                  ),
+                                  _sysKeyPill(
+                                    '',
+                                    () => _sendSysControlKey('VK_DOWN'),
+                                    icon: Icons.keyboard_arrow_down_rounded,
+                                    minWidth: 32,
+                                  ),
+                                  _sysKeyPill(
+                                    '',
+                                    () => _sendSysControlKey('VK_RIGHT'),
+                                    icon: Icons.keyboard_arrow_right_rounded,
+                                    minWidth: 32,
+                                  ),
+                                  _sysKeyPill(
+                                    '⌘␣',
+                                    () => sendMacShortcut(
+                                      sid,
+                                      'VK_SPACE',
+                                      command: true,
+                                    ),
+                                  ),
+                                  _sysKeyPill(
+                                    '⌘C',
+                                    () => sendMacShortcut(
+                                      sid,
+                                      'VK_C',
+                                      command: true,
+                                    ),
+                                  ),
+                                  _sysKeyPill(
+                                    '⌘V',
+                                    () => sendMacShortcut(
+                                      sid,
+                                      'VK_V',
+                                      command: true,
+                                    ),
+                                  ),
+                                  _sysKeyPill(
+                                    '⌘Z',
+                                    () => sendMacShortcut(
+                                      sid,
+                                      'VK_Z',
+                                      command: true,
+                                    ),
+                                  ),
+                                  _sysKeyPill(
+                                    'del',
+                                    () => _sendSysControlKey('VK_DELETE'),
+                                  ),
+                                  _sysKeyPill(
+                                    'fn',
+                                    () => setState(() => _showSysFnRow = true),
+                                  ),
+                                ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (widget.mode == YoseiDeckMode.systemKeyboard) {
-      return const SizedBox.shrink();
+    if (widget.layout.isSystemKeyboardVisible) {
+      return _buildSystemKeyboardHeaderBar();
     }
     if (widget.mode == YoseiDeckMode.collapsed) {
       return _buildCollapsedBar();
     }
+    // While native iOS keyboard is still sliding up (kb <= 20), keep the Trackpad
+    // deck rendered beneath it so UIKit's keyboard glides smoothly over the pad.
     return _buildExpandedDeck();
   }
 }
@@ -1064,21 +1404,21 @@ class YoseiCustomMacKeyboard extends StatefulWidget {
 }
 
 class _YoseiCustomMacKeyboardState extends State<YoseiCustomMacKeyboard> {
-  _ModState _ctrl = _ModState.off;
-  _ModState _alt = _ModState.off;
-  _ModState _command = _ModState.off;
-  _ModState _shift = _ModState.off;
+  YoseiModState _ctrl = YoseiModState.off;
+  YoseiModState _alt = YoseiModState.off;
+  YoseiModState _command = YoseiModState.off;
+  YoseiModState _shift = YoseiModState.off;
   bool _capsLock = false;
 
   final Map<String, DateTime> _lastModTap = {};
 
-  bool get _shiftOn => _shift != _ModState.off;
-  bool get _ctrlOn => _ctrl != _ModState.off;
-  bool get _altOn => _alt != _ModState.off;
-  bool get _cmdOn => _command != _ModState.off;
+  bool get _shiftOn => _shift != YoseiModState.off;
+  bool get _ctrlOn => _ctrl != YoseiModState.off;
+  bool get _altOn => _alt != YoseiModState.off;
+  bool get _cmdOn => _command != YoseiModState.off;
   bool get _anyNonShiftMod => _ctrlOn || _altOn || _cmdOn;
 
-  void _toggleModifier(String id, _ModState current, ValueChanged<_ModState> set) {
+  void _toggleModifier(String id, YoseiModState current, ValueChanged<YoseiModState> set) {
     HapticFeedback.selectionClick();
     final now = DateTime.now();
     final prev = _lastModTap[id];
@@ -1086,32 +1426,32 @@ class _YoseiCustomMacKeyboardState extends State<YoseiCustomMacKeyboard> {
     final isDouble = prev != null && now.difference(prev).inMilliseconds < 320;
 
     setState(() {
-      if (isDouble && current != _ModState.locked) {
-        set(_ModState.locked);
-      } else if (current == _ModState.off) {
-        set(_ModState.armed);
+      if (isDouble && current != YoseiModState.locked) {
+        set(YoseiModState.locked);
+      } else if (current == YoseiModState.off) {
+        set(YoseiModState.armed);
       } else {
-        set(_ModState.off);
+        set(YoseiModState.off);
       }
     });
   }
 
   void _consumeArmedModifiers() {
     bool changed = false;
-    if (_ctrl == _ModState.armed) {
-      _ctrl = _ModState.off;
+    if (_ctrl == YoseiModState.armed) {
+      _ctrl = YoseiModState.off;
       changed = true;
     }
-    if (_alt == _ModState.armed) {
-      _alt = _ModState.off;
+    if (_alt == YoseiModState.armed) {
+      _alt = YoseiModState.off;
       changed = true;
     }
-    if (_command == _ModState.armed) {
-      _command = _ModState.off;
+    if (_command == YoseiModState.armed) {
+      _command = YoseiModState.off;
       changed = true;
     }
-    if (_shift == _ModState.armed) {
-      _shift = _ModState.off;
+    if (_shift == YoseiModState.armed) {
+      _shift = YoseiModState.off;
       changed = true;
     }
     if (changed && mounted) setState(() {});
@@ -1216,7 +1556,7 @@ class _YoseiCustomMacKeyboardState extends State<YoseiCustomMacKeyboard> {
 
   Widget _modKey(
     String label,
-    _ModState state,
+    YoseiModState state,
     VoidCallback onTap, {
     int flex = 12,
     IconData? icon,
@@ -1235,30 +1575,36 @@ class _YoseiCustomMacKeyboardState extends State<YoseiCustomMacKeyboard> {
     return _buildKeyRow([
       _MacKeyCap(
         flex: 13,
+        label: widget.page == _MacKeyPage.abc ? '123' : 'ABC',
+        isModifier: true,
+        fontSize: 12.5,
+        onPress: widget.onTogglePage,
+      ),
+      _MacKeyCap(
+        flex: 11,
         label: 'esc',
         isModifier: true,
         fontSize: 11.5,
         onPress: () => _sendControlKey('VK_ESCAPE'),
       ),
       _modKey('⌃', _ctrl, () => _toggleModifier('ctrl', _ctrl, (s) => _ctrl = s),
-          flex: 12),
+          flex: 10),
       _modKey('⌥', _alt, () => _toggleModifier('alt', _alt, (s) => _alt = s),
-          flex: 12),
+          flex: 10),
       _modKey('⌘', _command,
           () => _toggleModifier('cmd', _command, (s) => _command = s),
-          flex: 13),
+          flex: 11),
       _MacKeyCap(
-        flex: 32,
+        flex: 28,
         label: 'space',
-        fontSize: 12,
+        fontSize: 12.5,
         repeatable: true,
         onPress: () => _sendControlKey('VK_SPACE'),
       ),
       _MacKeyCap(
-        flex: 18,
-        label: 'return',
+        flex: 17,
+        icon: Icons.keyboard_return_rounded,
         isModifier: true,
-        fontSize: 12,
         onPress: () => _sendControlKey('VK_RETURN'),
       ),
     ]);
@@ -1267,9 +1613,14 @@ class _YoseiCustomMacKeyboardState extends State<YoseiCustomMacKeyboard> {
   Widget _buildAbcRows() {
     return Column(
       children: [
-        // Row 1: ` 1 2 3 4 5 6 7 8 9 0
+        // Row 1: Compact number & Tab strip (keeps iOS QWERTY rows below full-width).
         _buildKeyRow([
-          _dualKey('`', '~'),
+          _MacKeyCap(
+            flex: 11,
+            icon: Icons.keyboard_tab_rounded,
+            isModifier: true,
+            onPress: () => _sendControlKey('VK_TAB'),
+          ),
           _dualKey('1', '!'),
           _dualKey('2', '@'),
           _dualKey('3', '#'),
@@ -1281,62 +1632,43 @@ class _YoseiCustomMacKeyboardState extends State<YoseiCustomMacKeyboard> {
           _dualKey('9', '('),
           _dualKey('0', ')'),
         ]),
-        const SizedBox(height: 5),
-        // Row 2: Tab + q..p
+        const SizedBox(height: 6),
+        // Row 2: True iOS full-width q..p
         _buildKeyRow([
-          _MacKeyCap(
-            flex: 12,
-            icon: Icons.keyboard_tab_rounded,
-            isModifier: true,
-            onPress: () => _sendControlKey('VK_TAB'),
-          ),
           for (final ch in ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'])
             _letterKey(ch),
         ]),
-        const SizedBox(height: 5),
-        // Row 3: Caps + a..l + #+=
+        const SizedBox(height: 6),
+        // Row 3: True iOS centered a..l with classic half-key side insets
         _buildKeyRow([
-          _MacKeyCap(
-            flex: 13,
-            icon: Icons.keyboard_capslock_rounded,
-            isModifier: true,
-            modState: _capsLock ? _ModState.locked : _ModState.off,
-            onPress: () {
-              HapticFeedback.selectionClick();
-              setState(() => _capsLock = !_capsLock);
-            },
-          ),
+          const Spacer(flex: 5),
           for (final ch in ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'])
             _letterKey(ch),
-          _MacKeyCap(
-            flex: 12,
-            label: '#+=',
-            isModifier: true,
-            fontSize: 11,
-            onPress: widget.onTogglePage,
-          ),
+          const Spacer(flex: 5),
         ]),
-        const SizedBox(height: 5),
-        // Row 4: Shift + z..m + Backspace
+        const SizedBox(height: 6),
+        // Row 4: True iOS Shift + z..m + Backspace
         _buildKeyRow([
           _modKey(
             '',
             _shift,
             () => _toggleModifier('shift', _shift, (s) => _shift = s),
-            flex: 15,
+            flex: 14,
             icon: Icons.arrow_upward_rounded,
           ),
+          const Spacer(flex: 2),
           for (final ch in ['z', 'x', 'c', 'v', 'b', 'n', 'm']) _letterKey(ch),
+          const Spacer(flex: 2),
           _MacKeyCap(
-            flex: 15,
+            flex: 14,
             icon: Icons.backspace_outlined,
             isModifier: true,
             repeatable: true,
             onPress: () => _sendControlKey('VK_BACK'),
           ),
         ]),
-        const SizedBox(height: 5),
-        // Row 5: esc ⌃ ⌥ ⌘ space return
+        const SizedBox(height: 6),
+        // Row 5: 123 | esc | ⌃ ⌥ ⌘ | space | return
         _buildBottomRow(),
       ],
     );
@@ -1505,7 +1837,7 @@ class _MacKeyCap extends StatefulWidget {
   final String? secondaryLabel;
   final IconData? icon;
   final bool isModifier;
-  final _ModState modState;
+  final YoseiModState modState;
   final double? fontSize;
   final bool repeatable;
   final VoidCallback onPress;
@@ -1516,7 +1848,7 @@ class _MacKeyCap extends StatefulWidget {
     this.secondaryLabel,
     this.icon,
     this.isModifier = false,
-    this.modState = _ModState.off,
+    this.modState = YoseiModState.off,
     this.fontSize,
     this.repeatable = false,
     required this.onPress,
@@ -1571,51 +1903,51 @@ class _MacKeyCapState extends State<_MacKeyCap> {
 
   @override
   Widget build(BuildContext context) {
-    final isModActive = widget.modState != _ModState.off;
-    final isLocked = widget.modState == _ModState.locked;
+    final isModActive = widget.modState != YoseiModState.off;
+    final isLocked = widget.modState == YoseiModState.locked;
 
     Color bg;
     if (_pressed) {
-      bg = const Color(0xFF474E63);
+      bg = const Color(0xFF6B6B72);
     } else if (isModActive) {
       bg = isLocked
           ? YoseiColors.bronze
           : YoseiColors.bronze.withOpacity(0.32);
     } else if (widget.isModifier) {
-      bg = const Color(0xFF202431);
+      bg = const Color(0xFF2B2B31);
     } else {
-      bg = const Color(0xFF2E3342);
+      bg = const Color(0xFF47474D);
     }
 
     final fg = isLocked
         ? YoseiColors.primaryButtonFg
-        : (isModActive ? const Color(0xFFF9D8B2) : YoseiColors.textPrimary);
+        : (isModActive ? const Color(0xFFF9D8B2) : Colors.white);
 
     return Expanded(
       flex: widget.flex,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2.0),
+        padding: const EdgeInsets.symmetric(horizontal: 2.3),
         child: Listener(
           behavior: HitTestBehavior.opaque,
           onPointerDown: _onDown,
           onPointerUp: (_) => _onUpOrCancel(),
           onPointerCancel: (_) => _onUpOrCancel(),
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 60),
+            duration: const Duration(milliseconds: 55),
             decoration: BoxDecoration(
               color: bg,
-              borderRadius: BorderRadius.circular(7.5),
+              borderRadius: BorderRadius.circular(8.5),
               border: Border.all(
                 color: isModActive
                     ? YoseiColors.bronze.withOpacity(0.85)
-                    : Colors.white.withOpacity(_pressed ? 0.22 : 0.08),
-                width: isModActive ? 1.0 : 0.6,
+                    : Colors.white.withOpacity(_pressed ? 0.28 : 0.11),
+                width: isModActive ? 1.0 : 0.65,
               ),
               boxShadow: const [
                 BoxShadow(
-                  color: Color(0x66000000),
-                  offset: Offset(0, 1.2),
-                  blurRadius: 0.5,
+                  color: Color(0x88000000),
+                  offset: Offset(0, 1.3),
+                  blurRadius: 0.6,
                 ),
               ],
             ),
@@ -1623,7 +1955,7 @@ class _MacKeyCapState extends State<_MacKeyCap> {
               alignment: Alignment.center,
               children: [
                 if (widget.icon != null)
-                  Icon(widget.icon, size: 17, color: fg)
+                  Icon(widget.icon, size: 19, color: fg)
                 else if (widget.secondaryLabel != null)
                   Column(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -1632,8 +1964,8 @@ class _MacKeyCapState extends State<_MacKeyCap> {
                         widget.label,
                         style: TextStyle(
                           color: fg,
-                          fontSize: widget.fontSize ?? 14.5,
-                          fontWeight: FontWeight.w500,
+                          fontSize: widget.fontSize ?? 15.0,
+                          fontWeight: FontWeight.w400,
                           height: 1.05,
                         ),
                       ),
@@ -1641,7 +1973,7 @@ class _MacKeyCapState extends State<_MacKeyCap> {
                       Text(
                         widget.secondaryLabel!,
                         style: TextStyle(
-                          color: fg.withOpacity(0.45),
+                          color: fg.withOpacity(0.48),
                           fontSize: 9.0,
                           fontWeight: FontWeight.w500,
                           height: 1.0,
@@ -1656,11 +1988,11 @@ class _MacKeyCapState extends State<_MacKeyCap> {
                     overflow: TextOverflow.visible,
                     style: TextStyle(
                       color: fg,
-                      fontSize: widget.fontSize ?? 15.5,
+                      fontSize: widget.fontSize ?? 18.5,
                       fontWeight: widget.isModifier
-                          ? FontWeight.w600
+                          ? FontWeight.w500
                           : FontWeight.w400,
-                      letterSpacing: -0.1,
+                      letterSpacing: -0.2,
                     ),
                   ),
                 if (isLocked)

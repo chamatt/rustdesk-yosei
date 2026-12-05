@@ -127,8 +127,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _yoseiAppsRefreshTimer;
   Timer? _yoseiDeckSyncTimer;
   YoseiDeckMode _yoseiDeckMode = YoseiDeckMode.trackpad;
+  YoseiDeckMode _yoseiDeckModeBeforeSysKb = YoseiDeckMode.trackpad;
   YoseiDeckMode? _yoseiDeckModeBeforeAutoKb;
   double _yoseiDeckExpandedHeight = 0.0;
+  YoseiModState _sysCtrl = YoseiModState.off;
+  YoseiModState _sysAlt = YoseiModState.off;
+  YoseiModState _sysCmd = YoseiModState.off;
+  YoseiModState _sysShift = YoseiModState.off;
+  final Map<String, DateTime> _lastSysModTap = {};
   Size? _yoseiLastLogicalSize;
   bool _iosKeyboardShownForEdit = false;
   final RxInt _yoseiContentVersion = 0.obs;
@@ -191,6 +197,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (_yoseiDeckMode == YoseiDeckMode.systemKeyboard) {
         _yoseiDeckMode = YoseiDeckMode.trackpad;
       }
+      _yoseiDeckModeBeforeSysKb = _yoseiDeckMode;
       _yoseiDeckExpandedHeight = YoseiPrefs.deckExpandedHeight;
       YoseiSafeLayout.setDeckState(_yoseiDeckMode, _yoseiDeckExpandedHeight);
       final helperHost = YoseiPrefs.resolveHelperHostForPeer(widget.id);
@@ -438,8 +445,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (_showEdit && _iosKeyboardShownForEdit) {
           _showEdit = false;
           _iosKeyboardShownForEdit = false;
+          _resetSystemModifiers();
           if (_yoseiDeckMode == YoseiDeckMode.systemKeyboard) {
-            _yoseiDeckMode = YoseiDeckMode.keyboard;
+            _yoseiDeckMode = _yoseiDeckModeBeforeSysKb;
             YoseiSafeLayout.setDeckState(
                 _yoseiDeckMode, _yoseiDeckExpandedHeight);
             _yoseiContentVersion.value++;
@@ -468,11 +476,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
         SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle.light);
         _timer?.cancel();
+        _yoseiContentVersion.value++;
         _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
           if (!mounted || !_showEdit) return;
           if (!_mobileFocusNode.hasFocus) {
             _mobileFocusNode.requestFocus();
           }
+          gFFI.canvasModel.updateViewStyle();
         });
       } else {
         _timer?.cancel();
@@ -533,7 +543,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // Input the new string.
     if (newStr.length > 1) {
       bind.sessionInputString(sessionId: sessionId, value: newStr);
-    } else {
+      _consumeArmedSystemModifiers();
+    } else if (newStr.isNotEmpty) {
       inputChar(newStr);
     }
   }
@@ -595,16 +606,107 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  void _syncSystemModifiersToInputModel() {
+    inputModel.ctrl = _sysCtrl != YoseiModState.off;
+    inputModel.alt = _sysAlt != YoseiModState.off;
+    inputModel.command = _sysCmd != YoseiModState.off;
+    inputModel.shift = _sysShift != YoseiModState.off;
+  }
+
+  void _toggleSystemModifier(String id) {
+    final now = DateTime.now();
+    final prev = _lastSysModTap[id];
+    _lastSysModTap[id] = now;
+    final isDouble = prev != null && now.difference(prev).inMilliseconds < 320;
+
+    YoseiModState nextState(YoseiModState cur) {
+      if (isDouble && cur != YoseiModState.locked) return YoseiModState.locked;
+      if (cur == YoseiModState.off) return YoseiModState.armed;
+      return YoseiModState.off;
+    }
+
+    setState(() {
+      switch (id) {
+        case 'ctrl':
+          _sysCtrl = nextState(_sysCtrl);
+          break;
+        case 'alt':
+          _sysAlt = nextState(_sysAlt);
+          break;
+        case 'cmd':
+          _sysCmd = nextState(_sysCmd);
+          break;
+        case 'shift':
+          _sysShift = nextState(_sysShift);
+          break;
+      }
+      _syncSystemModifiersToInputModel();
+    });
+  }
+
+  void _consumeArmedSystemModifiers() {
+    bool changed = false;
+    if (_sysCtrl == YoseiModState.armed) {
+      _sysCtrl = YoseiModState.off;
+      changed = true;
+    }
+    if (_sysAlt == YoseiModState.armed) {
+      _sysAlt = YoseiModState.off;
+      changed = true;
+    }
+    if (_sysCmd == YoseiModState.armed) {
+      _sysCmd = YoseiModState.off;
+      changed = true;
+    }
+    if (_sysShift == YoseiModState.armed) {
+      _sysShift = YoseiModState.off;
+      changed = true;
+    }
+    if (changed) {
+      _syncSystemModifiersToInputModel();
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _resetSystemModifiers() {
+    _sysCtrl = YoseiModState.off;
+    _sysAlt = YoseiModState.off;
+    _sysCmd = YoseiModState.off;
+    _sysShift = YoseiModState.off;
+    _syncSystemModifiersToInputModel();
+  }
+
+  String _mapCharToVkForShortcut(String char) {
+    final lower = char.toLowerCase();
+    if (lower.length == 1) {
+      final code = lower.codeUnitAt(0);
+      if (code >= 97 && code <= 122) return 'VK_${lower.toUpperCase()}';
+      if (code >= 48 && code <= 57) return 'VK_$lower';
+    }
+    return char;
+  }
+
   void inputChar(String char) {
-    if (!inputModel.keyboardInputAllowed) {
+    if (!inputModel.keyboardInputAllowed || char.isEmpty) {
       return;
     }
+    final hasNonShiftMod =
+        inputModel.ctrl || inputModel.alt || inputModel.command;
     if (char == '\n') {
-      char = 'VK_RETURN';
+      inputModel.inputKey('VK_RETURN');
     } else if (char == ' ') {
-      char = 'VK_SPACE';
+      inputModel.inputKey('VK_SPACE');
+    } else if (isIOS && hasNonShiftMod) {
+      inputModel.inputKey(_mapCharToVkForShortcut(char));
+    } else if (isIOS && char.codeUnitAt(0) > 127) {
+      // Send accented characters (e.g. ç, ã, é) & symbols as Unicode text on macOS.
+      bind.sessionInputString(sessionId: sessionId, value: char);
+    } else {
+      inputModel.inputKey(char);
     }
-    inputModel.inputKey(char);
+    if (isIOS) {
+      _consumeArmedSystemModifiers();
+    }
   }
 
   void openKeyboard() {
@@ -742,6 +844,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _yoseiKeyboardAutoOpened = false;
     }
     if (mode == YoseiDeckMode.systemKeyboard) {
+      if (prevMode != YoseiDeckMode.systemKeyboard) {
+        _yoseiDeckModeBeforeSysKb = prevMode;
+      }
       _yoseiDeckMode = mode;
       YoseiSafeLayout.setDeckState(_yoseiDeckMode, _yoseiDeckExpandedHeight);
       _yoseiContentVersion.value++;
@@ -753,6 +858,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _dismissSoftKeyboard(restoreDeck: false);
     }
     _yoseiDeckMode = mode;
+    _yoseiDeckModeBeforeSysKb = mode;
     YoseiSafeLayout.setDeckState(_yoseiDeckMode, _yoseiDeckExpandedHeight);
     if (persist) {
       unawaited(YoseiPrefs.setDeckMode(mode));
@@ -797,8 +903,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _timer?.cancel();
     _iosKeyboardShownForEdit = false;
     _yoseiKeyboardAutoOpened = false;
+    _resetSystemModifiers();
     if (restoreDeck && isIOS && _yoseiDeckMode == YoseiDeckMode.systemKeyboard) {
-      _yoseiDeckMode = YoseiDeckMode.keyboard;
+      _yoseiDeckMode = _yoseiDeckModeBeforeSysKb;
       YoseiSafeLayout.setDeckState(_yoseiDeckMode, _yoseiDeckExpandedHeight);
       _yoseiContentVersion.value++;
     }
@@ -823,20 +930,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final info = await _yoseiHelper!.queryFocusedInput();
       if (!mounted || info == null || !info.accessibilityGranted) return;
       if (info.isTextInput) {
-        if (_yoseiDeckMode != YoseiDeckMode.keyboard &&
-            _yoseiDeckMode != YoseiDeckMode.systemKeyboard) {
+        if (_yoseiDeckMode != YoseiDeckMode.systemKeyboard &&
+            _yoseiDeckMode != YoseiDeckMode.keyboard) {
           _yoseiDeckModeBeforeAutoKb ??= _yoseiDeckMode;
           _yoseiKeyboardAutoOpened = true;
-          _setYoseiDeckMode(YoseiDeckMode.keyboard, persist: false);
+          _setYoseiDeckMode(YoseiDeckMode.systemKeyboard, persist: false);
         }
       } else if (_yoseiKeyboardAutoOpened) {
         _yoseiKeyboardAutoOpened = false;
+        final restore = _yoseiDeckModeBeforeAutoKb ?? _yoseiDeckModeBeforeSysKb;
+        _yoseiDeckModeBeforeAutoKb = null;
         if (_showEdit) {
           _dismissSoftKeyboard(restoreDeck: false);
         }
-        final restore = _yoseiDeckModeBeforeAutoKb;
-        _yoseiDeckModeBeforeAutoKb = null;
-        if (restore != null && restore != _yoseiDeckMode) {
+        if (restore != _yoseiDeckMode) {
           _setYoseiDeckMode(restore, persist: false);
         }
       }
@@ -938,7 +1045,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       },
       child: Scaffold(
         backgroundColor: YoseiColors.bg,
-        resizeToAvoidBottomInset: true,
+        // YoseiSafeLayout handles live viewInsets.bottom directly so Overlay,
+        // CanvasModel, and the Liquid Glass keyboard header share one exact height
+        // with zero double-subtraction or black void.
+        resizeToAvoidBottomInset: false,
         body: Obx(
           () => getRawPointerAndKeyBody(
             Stack(
@@ -997,7 +1107,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     final minScale = gFFI.imageModel.minScale;
                     final isZoomedIn = gFFI.imageModel.image != null &&
                         gFFI.canvasModel.scale > minScale * 1.04;
-                    final kbOpen = keyboardIsVisible || _showEdit;
                     void openScreensSheet() {
                       showYoseiScreensSheet(
                         context: context,
@@ -1095,79 +1204,72 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               ),
                             ),
                           ),
-                        if (!kbOpen)
-                          YoseiControlDeck(
-                            layout: layout,
-                            mode: _yoseiDeckMode,
-                            expandedHeight: _yoseiDeckExpandedHeight,
-                            ffi: gFFI,
-                            sessionId: sessionId,
-                            virtualDisplayActive:
-                                _yoseiHelper?.virtualActive ?? false,
-                            apps: _yoseiMacApps,
-                            appsLoading: _yoseiDockLoading,
-                            onModeChanged: (m) => _setYoseiDeckMode(m),
-                            onLiveHeightChanged: _onYoseiDeckLiveHeightChanged,
-                            onHeightCommitted: _onYoseiDeckHeightCommitted,
-                            onOpenSystemKeyboard: () => _setYoseiDeckMode(
-                              YoseiDeckMode.systemKeyboard,
-                              persist: false,
-                            ),
-                            onOpenScreens: openScreensSheet,
-                            onOpenActions: _openYoseiActionsSheet,
-                            onFillWindow: () async {
-                              final ok =
-                                  await _yoseiHelper?.fillFrontWindow() ??
-                                      false;
-                              if (!ok && mounted) {
-                                await _yoseiHelper
-                                    ?.openAccessibilitySettings();
-                              }
-                            },
-                            onSpotlight: () {
-                              sendMacShortcut(
-                                sessionId,
-                                'VK_SPACE',
-                                command: true,
-                              );
-                              if (_yoseiAutoKeyboard) {
-                                _yoseiDeckModeBeforeAutoKb ??= _yoseiDeckMode;
-                                _yoseiKeyboardAutoOpened = true;
-                                _setYoseiDeckMode(
-                                  YoseiDeckMode.keyboard,
-                                  persist: false,
-                                );
-                              }
-                            },
-                            onSelectApp: (app) async {
-                              await _yoseiHelper?.activateApp(
-                                app.bundleId,
-                                fillScreen: _yoseiAutoFillWindows,
-                              );
-                              Future.delayed(
-                                const Duration(milliseconds: 450),
-                                () => _refreshYoseiApps(silent: true),
-                              );
-                            },
-                            onRemotePointerClick: () =>
-                                _scheduleYoseiFocusKeyboardCheck(),
+                        YoseiControlDeck(
+                          layout: layout,
+                          mode: _yoseiDeckMode,
+                          expandedHeight: _yoseiDeckExpandedHeight,
+                          ffi: gFFI,
+                          sessionId: sessionId,
+                          virtualDisplayActive:
+                              _yoseiHelper?.virtualActive ?? false,
+                          apps: _yoseiMacApps,
+                          appsLoading: _yoseiDockLoading,
+                          onModeChanged: (m) => _setYoseiDeckMode(m),
+                          onLiveHeightChanged: _onYoseiDeckLiveHeightChanged,
+                          onHeightCommitted: _onYoseiDeckHeightCommitted,
+                          onOpenSystemKeyboard: () => _setYoseiDeckMode(
+                            YoseiDeckMode.systemKeyboard,
+                            persist: false,
                           ),
+                          onDismissSystemKeyboard: () =>
+                              _dismissSoftKeyboard(restoreDeck: true),
+                          sysCtrlState: _sysCtrl,
+                          sysAltState: _sysAlt,
+                          sysCmdState: _sysCmd,
+                          sysShiftState: _sysShift,
+                          onToggleSystemModifier: _toggleSystemModifier,
+                          onConsumeArmedSystemModifiers:
+                              _consumeArmedSystemModifiers,
+                          onOpenScreens: openScreensSheet,
+                          onOpenActions: _openYoseiActionsSheet,
+                          onFillWindow: () async {
+                            final ok =
+                                await _yoseiHelper?.fillFrontWindow() ?? false;
+                            if (!ok && mounted) {
+                              await _yoseiHelper?.openAccessibilitySettings();
+                            }
+                          },
+                          onSpotlight: () {
+                            sendMacShortcut(
+                              sessionId,
+                              'VK_SPACE',
+                              command: true,
+                            );
+                            if (_yoseiAutoKeyboard) {
+                              _yoseiDeckModeBeforeAutoKb ??= _yoseiDeckMode;
+                              _yoseiKeyboardAutoOpened = true;
+                              _setYoseiDeckMode(
+                                YoseiDeckMode.systemKeyboard,
+                                persist: false,
+                              );
+                            }
+                          },
+                          onSelectApp: (app) async {
+                            await _yoseiHelper?.activateApp(
+                              app.bundleId,
+                              fillScreen: _yoseiAutoFillWindows,
+                            );
+                            Future.delayed(
+                              const Duration(milliseconds: 450),
+                              () => _refreshYoseiApps(silent: true),
+                            );
+                          },
+                          onRemotePointerClick: () =>
+                              _scheduleYoseiFocusKeyboardCheck(),
+                        ),
                       ],
                     );
                   },
-                ),
-              if (keyboardIsVisible || _showEdit)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: YoseiMacKeyboardBar(
-                    inputModel: inputModel,
-                    sessionId: sessionId,
-                    onDismissKeyboard: _dismissSoftKeyboard,
-                    onSwitchToCustomKeys: () =>
-                        _setYoseiDeckMode(YoseiDeckMode.keyboard),
-                  ),
                 ),
             ],
             ),

@@ -149,7 +149,9 @@ class YoseiSafeLayout {
   static double defaultExpandedDeckHeight(MediaQueryData mq) {
     final isPortrait = mq.size.height >= mq.size.width;
     if (isPortrait) {
-      return (mq.size.height * 0.365).clamp(286.0, 328.0);
+      // Matched to native iOS keyboard (~302pt) + Liquid Glass header card (~82pt)
+      // so swapping between Trackpad and iOS Keyboard keeps the Mac viewport steady.
+      return (mq.size.height * 0.415).clamp(318.0, 368.0);
     }
     return (mq.size.height * 0.45).clamp(186.0, 232.0);
   }
@@ -178,6 +180,8 @@ class YoseiSafeLayout {
   final Size zoomedOutFitSize;
   final bool isPortrait;
   final YoseiDeckMode deckMode;
+  final double keyboardInset;
+  final bool isSystemKeyboardVisible;
 
   const YoseiSafeLayout({
     required this.topInset,
@@ -192,6 +196,8 @@ class YoseiSafeLayout {
     required this.zoomedOutFitSize,
     required this.isPortrait,
     required this.deckMode,
+    required this.keyboardInset,
+    required this.isSystemKeyboardVisible,
   });
 
   static YoseiSafeLayout compute(
@@ -215,8 +221,8 @@ class YoseiSafeLayout {
         : (mq.padding.right > 0 ? mq.padding.right + 4.0 : 12.0);
 
     final kb = includeKeyboard ? mq.viewInsets.bottom : 0.0;
-    final sysKeyboardOpen = kb > 40.0;
-    final mode = sysKeyboardOpen
+    final sysKeyboardVisible = kb > 20.0;
+    final mode = sysKeyboardVisible
         ? YoseiDeckMode.systemKeyboard
         : (overrideDeckMode ?? activeDeckMode);
 
@@ -224,27 +230,13 @@ class YoseiSafeLayout {
     double deckCardHeight;
     double bottomDeckInset;
 
-    if (mode == YoseiDeckMode.systemKeyboard) {
-      deckBottomPadding = 0.0;
-      deckCardHeight = 0.0;
-      if (sysKeyboardOpen) {
-        // Reserve space for the 2-row YoseiMacKeyboardBar docked right above UIKit's keyboard.
-        bottomDeckInset = 90.0;
-      } else {
-        // When measuring stable viewport (includeKeyboard: false), keep expanded deck inset
-        // so toggling UIKit's system keyboard never resizes the Mac virtual display.
-        final rawExp = overrideExpandedDeckHeight ?? activeExpandedDeckHeight;
-        final expH = (rawExp > 0 ? rawExp : defaultExpandedDeckHeight(mq))
-            .clamp(minExpandedDeckHeight(mq), maxExpandedDeckHeight(mq));
-        final expPad = isPortrait
-            ? (mq.padding.bottom > 16
-                ? (mq.padding.bottom - 14.0).clamp(12.0, 20.0)
-                : 10.0)
-            : (mq.padding.bottom > 10
-                ? (mq.padding.bottom - 8.0).clamp(8.0, 14.0)
-                : 8.0);
-        bottomDeckInset = expH + expPad + 8.0;
-      }
+    if (sysKeyboardVisible) {
+      // Native iOS keyboard is visible (Scaffold uses resizeToAvoidBottomInset: false
+      // on iOS, so kb is the exact live keyboard height). Dock the new Liquid Glass
+      // Split-Deck header card cleanly 6pt above UIKit's keyboard with zero black void.
+      deckBottomPadding = kb + 6.0;
+      deckCardHeight = isPortrait ? 82.0 : 44.0;
+      bottomDeckInset = deckBottomPadding + deckCardHeight + 6.0;
     } else if (mode == YoseiDeckMode.collapsed) {
       // Clear the iOS home-indicator / multitasking swipe strip cleanly.
       deckBottomPadding = isPortrait
@@ -257,7 +249,8 @@ class YoseiSafeLayout {
       deckCardHeight = isPortrait ? 48.0 : 42.0;
       bottomDeckInset = deckCardHeight + deckBottomPadding + 8.0;
     } else {
-      // Expanded Split-Deck (Trackpad or Custom Mac Keyboard).
+      // Expanded Split-Deck (Trackpad, Custom Mac Keyboard, or stable virtual-display
+      // footprint while native iOS keyboard is active).
       deckBottomPadding = isPortrait
           ? (mq.padding.bottom > 16
               ? (mq.padding.bottom - 14.0).clamp(12.0, 20.0)
@@ -274,7 +267,8 @@ class YoseiSafeLayout {
     }
 
     final w = (mq.size.width - leftInset - rightInset).clamp(1.0, 10000.0);
-    final h = (mq.size.height - topInset - bottomDeckInset - kb - extraBottomOverlay)
+    // Note: when sysKeyboardVisible is true, bottomDeckInset already includes kb.
+    final h = (mq.size.height - topInset - bottomDeckInset - extraBottomOverlay)
         .clamp(120.0, 10000.0);
     final viewportSize = Size(w, h);
 
@@ -292,6 +286,8 @@ class YoseiSafeLayout {
       zoomedOutFitSize: viewportSize,
       isPortrait: isPortrait,
       deckMode: mode,
+      keyboardInset: kb,
+      isSystemKeyboardVisible: sysKeyboardVisible,
     );
   }
 }
